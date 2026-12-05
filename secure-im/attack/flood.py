@@ -9,12 +9,16 @@ from __future__ import annotations
 import argparse
 import socket
 import time
+from threading import Event
 
 from common.timers import MAX_FRAME
 
 LOCAL = "127.0.0.1"
 MAX_RATE = 50
 MAX_SECONDS = 10
+SHOWCASE_RATE = 10
+SHOWCASE_SECONDS = 3.0
+SHOWCASE_MAX_ATTEMPTS = int(SHOWCASE_RATE * SHOWCASE_SECONDS)
 MIN_CHAT_PORT = 6100
 MAX_CHAT_PORT = 6307
 
@@ -73,6 +77,29 @@ def burst(host: str, port: int, count: int, mode: str, frame: bytes | None = Non
                 sock.close()
             except OSError:
                 pass
+
+
+def run_showcase_flood(port: int, mode: str, cancel: Event) -> tuple[int, int]:
+    """Run one fixed, cancellable loopback-only flood demo."""
+    if not 1 <= port <= 65535:
+        raise ValueError("port out of range")
+    if mode not in ("conn", "garbage"):
+        raise ValueError("showcase mode must be conn or garbage")
+
+    deadline = time.monotonic() + SHOWCASE_SECONDS
+    attempted = 0
+    opened = 0
+    while (
+        attempted < SHOWCASE_MAX_ATTEMPTS
+        and time.monotonic() < deadline
+        and not cancel.is_set()
+    ):
+        attempted += 1
+        opened += burst(LOCAL, port, 1, mode)
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and cancel.wait(min(1 / SHOWCASE_RATE, remaining)):
+            break
+    return attempted, opened
 
 
 def main(argv: list[str] | None = None) -> int:

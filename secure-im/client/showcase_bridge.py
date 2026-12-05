@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +23,9 @@ FRONTEND_ORIGINS = frozenset({"http://localhost:3000", "http://127.0.0.1:3000"})
 SHOWCASE_USERS = ("Alice", "Bob")
 EVENT_LIMIT = 500
 BODY_LIMIT = 4096
+DEFAULT_FRONTEND_PORT = 3000
+DEMO_START_COOLDOWN_S = 1.0
+ACTIVE_DEMO_STATES = frozenset({"queued", "starting", "running", "delivery_pending"})
 
 
 class BridgeError(Exception):
@@ -60,11 +64,29 @@ class ShowcaseBridge:
         }
         self.events: deque[dict[str, Any]] = deque(maxlen=EVENT_LIMIT)
         self.next_event_id = 1
+        self.demo_start_lock = threading.Lock()
+        self.next_demo_id = 1
+        self.demo: dict[str, Any] | None = None
+        self.demo_sent_numbers: set[int] = set()
+        self.demo_received_numbers: set[int] = set()
+        self.demo_sender_finished = False
+        self.demo_last_started = 0.0
+        self.frontend_origins = FRONTEND_ORIGINS
         self.httpd: ThreadingHTTPServer | None = None
 
-    def start(self, host: str = LOOPBACK, port: int = 8765) -> None:
+    def start(
+        self,
+        host: str = LOOPBACK,
+        port: int = 8765,
+        frontend_port: int = DEFAULT_FRONTEND_PORT,
+    ) -> None:
         if host != LOOPBACK:
             raise ValueError("the showcase bridge may bind only to 127.0.0.1")
+        if not 1 <= frontend_port <= 65535:
+            raise ValueError("the frontend port must be between 1 and 65535")
+        self.frontend_origins = frozenset(
+            {f"http://localhost:{frontend_port}", f"http://127.0.0.1:{frontend_port}"}
+        )
         self.server.start()
         self.server_port = self.server.port
         try:
@@ -74,6 +96,7 @@ class ShowcaseBridge:
             raise
         self.httpd.daemon_threads = True
         self.httpd.bridge = self  # type: ignore[attr-defined]
+        self.httpd.frontend_origins = self.frontend_origins  # type: ignore[attr-defined]
         self.httpd.timeout = 0.5
 
     def serve_forever(self) -> None:
@@ -98,6 +121,7 @@ class ShowcaseBridge:
                 "users": [dict(self.users[name]) for name in SHOWCASE_USERS],
                 "lastEventId": self.next_event_id - 1,
                 "events": [dict(event) for event in self.events],
+                "demo": None if self.demo is None else dict(self.demo),
             }
 
     def events_after(self, event_id: int) -> list[dict[str, Any]]:
@@ -173,9 +197,84 @@ class ShowcaseBridge:
         with self.lock:
             if self.users[user]["phase"] != "chatting":
                 raise BridgeError(409, f"{user} is not in an active chat")
+            if (
+                self.demo is not None
+                and self.demo["kind"] == "spam"
+                and self.demo["status"] in ACTIVE_DEMO_STATES
+            ):
+                raise BridgeError(409, "Wait for the numbered message stream to finish before sending")
             app = self.apps.get(user)
             if app is None or not app.submit_message(text):
                 raise BridgeError(409, f"{user} is not connected")
+
+    def start_spam_demo(self, user: str) -> int:
+        self._user(user)
+        with self.demo_start_lock:
+            with self.lock:
+                peer = self._require_active_chat(user)
+                self._reserve_demo_slot()
+                app = self.apps.get(user)
+                if app is None:
+                    raise BridgeError(409, "The selected client is not connected")
+                demo_id = self.next_demo_id
+                self.next_demo_id += 1
+                self.demo = {
+                    "id": demo_id,
+                    "kind": "spam",
+                    "status": "queued",
+                    "user": user,
+                    "peer": peer,
+                    "expected": 200,
+                    "submitted": 0,
+                    "received": 0,
+                    "cancelled": False,
+                    "reason": None,
+                }
+                self.demo_sent_numbers = set()
+                self.demo_received_numbers = set()
+                self.demo_sender_finished = False
+                self.demo_last_started = time.monotonic()
+            if not app.submit_spam_demo(demo_id):
+                with self.lock:
+                    if self.demo is not None and self.demo["id"] == demo_id:
+                        self.demo["status"] = "rejected"
+                        self.demo["reason"] = "The selected client is not connected"
+                raise BridgeError(409, "The selected client is not connected")
+            return demo_id
+
+    def start_flood_demo(self, mode: str) -> int:
+        if mode not in ("conn", "garbage"):
+            raise BridgeError(400, "Only connection and garbage modes are available")
+        with self.demo_start_lock:
+            with self.lock:
+                self._require_active_chat("Alice")
+                self._reserve_demo_slot()
+                demo_id = self.next_demo_id
+                self.next_demo_id += 1
+                self.demo = {
+                    "id": demo_id,
+                    "kind": "flood",
+                    "status": "starting",
+                    "user": None,
+                    "mode": mode,
+                    "attempted": 0,
+                    "opened": 0,
+                    "cancelled": False,
+                    "reason": None,
+                }
+                self.demo_last_started = time.monotonic()
+                apps = [self.apps.get(name) for name in SHOWCASE_USERS]
+            for app in apps:
+                if app is None:
+                    continue
+                accepted, _reason = app.request_flood_demo(demo_id, mode)
+                if accepted:
+                    return demo_id
+            with self.lock:
+                if self.demo is not None and self.demo["id"] == demo_id:
+                    self.demo["status"] = "rejected"
+                    self.demo["reason"] = "No active exposed chat endpoint"
+            raise BridgeError(409, "Flood demo requires an active exposed chat endpoint")
 
     def end_chat(self, user: str) -> None:
         self._user(user)
@@ -197,6 +296,24 @@ class ShowcaseBridge:
             if self.users[user]["phase"] not in ("ready", "requesting", "incoming"):
                 raise BridgeError(409, f"{user} cannot disconnect in the current state")
             self._submit(user, "/quit")
+
+    def _require_active_chat(self, user: str) -> str:
+        state = self.users[user]
+        peer = state.get("peer")
+        if (
+            state["phase"] != "chatting"
+            or peer not in SHOWCASE_USERS
+            or self.users[peer]["phase"] != "chatting"
+            or self.users[peer].get("peer") != user
+        ):
+            raise BridgeError(409, "A live peer chat is required for this demo")
+        return peer
+
+    def _reserve_demo_slot(self) -> None:
+        if self.demo is not None and self.demo["status"] in ACTIVE_DEMO_STATES:
+            raise BridgeError(409, "Another local demo is already running")
+        if time.monotonic() - self.demo_last_started < DEMO_START_COOLDOWN_S:
+            raise BridgeError(429, "Wait briefly before starting another local demo")
 
     def _submit(self, user: str, command: str) -> None:
         app = self.apps.get(user)
@@ -271,9 +388,143 @@ class ShowcaseBridge:
                     "pressure": data.get("p"),
                     "score": data.get("score"),
                 }
+            self._update_demo_from_client(kind, user, data)
             safe_event = self._safe_event(kind, data)
             if safe_event is not None:
                 self._publish(safe_event[0], **safe_event[1])
+
+    def _update_demo_from_client(self, kind: str, user: str, data: dict[str, object]) -> None:
+        demo = self.demo
+        if demo is None:
+            return
+        demo_id = data.get("demo_id")
+        if kind == "spam_demo_started" and demo["kind"] == "spam" and demo["id"] == demo_id:
+            demo["status"] = "running"
+            self._publish(
+                "spam_demo_started",
+                user=user,
+                demoId=demo["id"],
+                expected=demo["expected"],
+            )
+            return
+        if kind == "message" and demo["kind"] == "spam":
+            number = self._spam_message_number(data.get("text"), demo["expected"])
+            if number is not None:
+                if user == demo["user"] and data.get("demo_id") == demo["id"] and data.get("direction") == "sent":
+                    self.demo_sent_numbers.add(number)
+                    demo["submitted"] = len(self.demo_sent_numbers)
+                elif (
+                    user == demo["peer"]
+                    and data.get("sender") == demo["user"]
+                    and data.get("direction") == "received"
+                ):
+                    self.demo_received_numbers.add(number)
+                    demo["received"] = min(len(self.demo_received_numbers), demo["submitted"] or demo["expected"])
+                    if len(self.demo_received_numbers) % 25 == 0:
+                        self._publish(
+                            "spam_demo_progress",
+                            user=demo["user"],
+                            demoId=demo["id"],
+                            expected=demo["expected"],
+                            submitted=demo["submitted"],
+                            received=demo["received"],
+                        )
+                    self._finish_spam_demo_if_ready()
+            return
+        if kind == "spam_demo_finished" and demo["kind"] == "spam" and demo["id"] == demo_id:
+            submitted = data.get("submitted")
+            if isinstance(submitted, int) and not isinstance(submitted, bool):
+                demo["submitted"] = max(0, min(demo["expected"], submitted))
+            demo["received"] = min(len(self.demo_received_numbers), demo["submitted"])
+            demo["cancelled"] = data.get("cancelled") is True
+            reason = data.get("reason")
+            demo["reason"] = reason if isinstance(reason, str) else None
+            self.demo_sender_finished = True
+            self._finish_spam_demo_if_ready()
+            if demo["status"] == "delivery_pending":
+                self._publish(
+                    "spam_demo_sending_finished",
+                    user=user,
+                    demoId=demo["id"],
+                    expected=demo["expected"],
+                    submitted=demo["submitted"],
+                    received=demo["received"],
+                )
+            return
+        if kind == "flood_demo_started" and demo["kind"] == "flood" and demo["id"] == demo_id:
+            demo["status"] = "running"
+            demo["user"] = user
+            demo["mode"] = data.get("mode")
+            self._publish(
+                "flood_demo_started",
+                user=user,
+                demoId=demo["id"],
+                mode=demo["mode"],
+            )
+            return
+        if kind == "flood_demo_finished" and demo["kind"] == "flood" and demo["id"] == demo_id:
+            demo["status"] = "cancelled" if data.get("cancelled") is True else "completed"
+            demo["attempted"] = data.get("attempted", 0)
+            demo["opened"] = data.get("opened", 0)
+            demo["cancelled"] = data.get("cancelled") is True
+            reason = data.get("reason")
+            demo["reason"] = reason if isinstance(reason, str) else None
+            self._publish(
+                "flood_demo_finished",
+                user=user,
+                demoId=demo["id"],
+                mode=demo["mode"],
+                attempted=demo["attempted"],
+                opened=demo["opened"],
+                cancelled=demo["cancelled"],
+                reason=demo["reason"],
+            )
+
+    @staticmethod
+    def _spam_message_number(value: object, expected: object) -> int | None:
+        if not isinstance(value, str) or not isinstance(expected, int) or not value.startswith("msg "):
+            return None
+        raw_number = value[4:]
+        if not raw_number.isdecimal():
+            return None
+        number = int(raw_number)
+        if 1 <= number <= expected and raw_number == str(number):
+            return number
+        return None
+
+    def _finish_spam_demo_if_ready(self) -> None:
+        demo = self.demo
+        if (
+            demo is None
+            or demo["kind"] != "spam"
+            or not self.demo_sender_finished
+            or demo["status"] in {"completed", "cancelled", "incomplete"}
+        ):
+            return
+        submitted = demo["submitted"]
+        received = min(len(self.demo_received_numbers), submitted)
+        demo["received"] = received
+        if received < submitted:
+            demo["status"] = "delivery_pending"
+            return
+        if demo["cancelled"]:
+            demo["status"] = "cancelled"
+            event_type = "spam_demo_cancelled"
+        elif submitted == demo["expected"]:
+            demo["status"] = "completed"
+            event_type = "spam_demo_completed"
+        else:
+            demo["status"] = "incomplete"
+            event_type = "spam_demo_incomplete"
+        self._publish(
+            event_type,
+            user=demo["user"],
+            demoId=demo["id"],
+            expected=demo["expected"],
+            submitted=submitted,
+            received=received,
+            reason=demo["reason"],
+        )
 
     @staticmethod
     def _safe_event(kind: str, data: dict[str, object]) -> tuple[str, dict[str, object]] | None:
@@ -291,7 +542,7 @@ class ShowcaseBridge:
             "request_refused": ("peer",),
             "chat_ready": ("peer",),
             "chat_failed": ("peer",),
-            "message": ("sender", "text", "sequence"),
+            "message": ("sender", "direction", "text", "sequence", "demo_id"),
             "ending": (),
             "chat_ended": (),
             "risk_sample": ("c", "i", "u", "p", "score"),
@@ -304,7 +555,12 @@ class ShowcaseBridge:
         }
         if kind not in fields:
             return None
-        return kind, {"user": user, **{key: data[key] for key in fields[kind] if key in data}}
+        safe_fields = {
+            ("demoId" if key == "demo_id" else key): data[key]
+            for key in fields[kind]
+            if key in data
+        }
+        return kind, {"user": user, **safe_fields}
 
     def _publish(self, kind: str, **data: object) -> None:
         event = {
@@ -352,6 +608,8 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             "/api/accept": ({"user"}, self._accept),
             "/api/decline": ({"user"}, self._decline),
             "/api/send": ({"user", "text"}, self._send),
+            "/api/spam": ({"user"}, self._spam),
+            "/api/flood": ({"mode"}, self._flood),
             "/api/end": ({"user"}, self._end),
             "/api/migrate": ({"user"}, self._migrate),
             "/api/disconnect": ({"user"}, self._disconnect),
@@ -381,7 +639,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             self._json(403, {"error": "Loopback requests only"})
             return False
         origin = self.headers.get("Origin")
-        if origin is not None and origin not in FRONTEND_ORIGINS:
+        if origin is not None and origin not in self.server.frontend_origins:
             self._json(403, {"error": "Untrusted browser origin"})
             return False
         if origin is None and self.command != "GET":
@@ -441,6 +699,14 @@ class _BridgeHandler(BaseHTTPRequestHandler):
     def _send(self, body: dict[str, Any]) -> dict[str, object]:
         self.bridge.send_message(body["user"], body["text"])
         return {}
+
+    def _spam(self, body: dict[str, Any]) -> dict[str, object]:
+        demo_id = self.bridge.start_spam_demo(body["user"])
+        return {"demoId": demo_id}
+
+    def _flood(self, body: dict[str, Any]) -> dict[str, object]:
+        demo_id = self.bridge.start_flood_demo(body["mode"])
+        return {"demoId": demo_id}
 
     def _end(self, body: dict[str, Any]) -> dict[str, object]:
         self.bridge.end_chat(body["user"])
@@ -504,11 +770,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the local secure-im showcase bridge")
     parser.add_argument("--host", choices=(LOOPBACK,), default=LOOPBACK)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--frontend-port", type=int, default=DEFAULT_FRONTEND_PORT)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    if not 1 <= args.frontend_port <= 65535:
+        parser.error("--frontend-port must be between 1 and 65535")
     bridge = ShowcaseBridge()
-    bridge.start(args.host, args.port)
+    bridge.start(args.host, args.port, args.frontend_port)
     print(f"Secure IM bridge listening on http://127.0.0.1:{args.port}", flush=True)
     print(f"Project server listening on 127.0.0.1:{bridge.server_port}", flush=True)
     try:

@@ -10,7 +10,7 @@ Python 3.11 or newer. RSA-PSS (signatures only) comes from the `cryptography` pa
 
 ## Live Next.js showcase
 
-The showcase in `frontend/` controls the real Python client and server. The bridge exposes only the connect, request/accept/decline, send, end, migrate, disconnect, state, and event-stream operations. It binds to `127.0.0.1`, validates the browser origin and request shape, and uses only the Alice/Bob loopback profiles. The browser never receives keys or protocol secrets. This is a local demo, not a deployed service.
+The showcase in `frontend/` controls the real Python client and server. The bridge exposes only the connect, request/accept/decline, send, spam demo, flood demo, end, migrate, disconnect, state, and event-stream operations. It binds to `127.0.0.1`, validates the browser origin and request shape, and uses only the Alice/Bob loopback profiles. The browser never receives keys or protocol secrets. This is a local demo, not a deployed service.
 
 If the private demo keys do not exist yet, generate them once from `secure-im/` (this creates ignored private-key files in `keys/`):
 
@@ -32,7 +32,13 @@ npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:3000`. Connect Alice and Bob, request a chat from either client card, accept on the other card, then send a message or manually migrate/end the active session. Status, chat, risk samples, and migration entries come from the running Python clients. A production frontend bundle can be checked with `cd frontend && npm run build`; to run it locally, use `npm run start` while the Python bridge is running. Both processes remain loopback-only.
+Open `http://127.0.0.1:3000`. Connect Alice and Bob, request a chat from either client card, accept on the other card, then send a message or manually migrate/end the active session. The numbered stream attempts up to 200 messages through the selected Python client at a bounded cadence; the UI reports completion only after Python has emitted all 200 received-message events. Migration stays available during the stream, and queued messages are resumed by the existing protocol. Ending the chat stops the stream.
+
+The local flood controls have only two fixed modes: connections or malformed frames. The Python session owner selects its currently exposed listener internally; requests contain no target host or port. Each run is capped at 10 attempts per second for at most 3 seconds (30 attempts total), and only one traffic demo can run at a time. The listener and bridge are loopback-only. This explicitly labeled local attack demo affects this local showcase only; observed risk and migration events appear only when emitted by Python, and a flood is not guaranteed to cause a move.
+
+Status, received chat messages, risk samples, and migration entries come from the running Python clients. A production frontend bundle can be checked with `cd frontend && npm run build`; to run it locally, use `npm run start` while the Python bridge is running. Both processes remain loopback-only.
+
+If the default ports are occupied, the bridge accepts `--port` and `--frontend-port` (both remain loopback-only), and the Next.js rewrite accepts `SECURE_IM_BRIDGE_PORT` after validating it as a numeric port; its destination host stays fixed at `127.0.0.1`. For a production build on alternate ports, set that variable when building so the rewrite is included in the generated bundle, for example `SECURE_IM_BRIDGE_PORT=8766 npm run build`; run the bridge with `--port 8766 --frontend-port 3001` and start Next.js on `127.0.0.1:3001`.
 
 ## Milestone M0: keys, group 14, RNG, crypto
 
