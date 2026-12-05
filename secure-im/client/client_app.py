@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from attack.flood import run_showcase_flood
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 
@@ -64,6 +65,9 @@ from common.timers import (
 )
 from common.transport import PeerClosed, recv_msg, send_msg
 
+SPAM_DEMO_MESSAGE_COUNT = 200
+SPAM_DEMO_STEP_S = 0.1
+
 
 @dataclass
 class _StrayPool:
@@ -73,6 +77,34 @@ class _StrayPool:
     busy: int = 0
     enqueued_at: deque[float] = field(default_factory=deque)
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass
+class _SpamDemoRun:
+    run_id: int
+    next_number: int = 1
+    submitted: int = 0
+
+
+@dataclass
+class _FloodStartRequest:
+    run_id: int
+    mode: str
+    reply: queue.Queue[tuple[bool, str]]
+    cancelled: threading.Event
+
+
+@dataclass
+class _FloodDemoRun:
+    run_id: int
+    mode: str
+    endpoint: tuple[str, int]
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    reason: str | None = None
+    worker: threading.Thread | None = None
+    attempted: int = 0
+    opened: int = 0
+    finished: bool = False
 
 
 class ClientApp:
@@ -118,6 +150,9 @@ class ClientApp:
         self._generation = 0
         self._quit_after_end = False
         self._stop = threading.Event()
+        self._spam_demo_run: _SpamDemoRun | None = None
+        self._spam_demo_timer: threading.Timer | None = None
+        self._flood_demo_run: _FloodDemoRun | None = None
 
     def run(self) -> None:
         try:
@@ -141,6 +176,7 @@ class ClientApp:
                 except queue.Empty:
                     continue
         finally:
+            self._finish_spam_demo(cancelled=True, reason="client stopped")
             self._close()
             self._emit("disconnected", user=self.name)
 
@@ -158,8 +194,33 @@ class ClientApp:
         self.events.put(("message-out", text))
         return True
 
+    def submit_spam_demo(self, run_id: int) -> bool:
+        """Queue the fixed-size numbered showcase stream."""
+        if not self.external_control or self._stop.is_set():
+            return False
+        self.events.put(("spam-demo-start", run_id))
+        return True
+
+    def request_flood_demo(self, run_id: int, mode: str, timeout: float = 2.0) -> tuple[bool, str]:
+        """Ask the session thread to target its current exposed local endpoint."""
+        if not self.external_control or self._stop.is_set():
+            return False, "The client is not available"
+        reply: queue.Queue[tuple[bool, str]] = queue.Queue(maxsize=1)
+        cancelled = threading.Event()
+        request = _FloodStartRequest(run_id, mode, reply, cancelled)
+        self.events.put(("flood-demo-start", request))
+        try:
+            return reply.get(timeout=timeout)
+        except queue.Empty:
+            cancelled.set()
+            self.events.put(("flood-demo-cancel", (run_id, "The start request timed out")))
+            return False, "The client did not confirm an active exposed endpoint"
+
     def stop(self) -> None:
         self._stop.set()
+        if self._spam_demo_timer is not None:
+            self._spam_demo_timer.cancel()
+        self._cancel_flood_demo("Client stopped")
         self.events.put(("eof", ""))
 
     def _emit(self, kind: str, **data: object) -> None:
@@ -172,6 +233,18 @@ class ClientApp:
             self._on_line(data)
         elif kind == "message-out":
             self._say(data)
+        elif kind == "spam-demo-start":
+            self._start_spam_demo(data)
+        elif kind == "spam-demo-step":
+            self._step_spam_demo(data)
+        elif kind == "flood-demo-start":
+            self._start_flood_demo(data)
+        elif kind == "flood-demo-finished":
+            self._finish_flood_demo(data)
+        elif kind == "flood-demo-cancel":
+            run_id, reason = data
+            if self._flood_demo_run is not None and self._flood_demo_run.run_id == run_id:
+                self._cancel_flood_demo(reason)
         elif kind == "server":
             self._on_server(data)
         elif kind == "peer":
@@ -185,6 +258,187 @@ class ClientApp:
             self._move_aborted()
         elif kind == "eof":
             self._stop.set()
+
+    def _start_spam_demo(self, run_id: int) -> None:
+        if self._spam_demo_run is not None:
+            self._emit(
+                "spam_demo_finished",
+                user=self.name,
+                demo_id=run_id,
+                expected=SPAM_DEMO_MESSAGE_COUNT,
+                submitted=0,
+                cancelled=True,
+                reason="Another stream is already running",
+            )
+            return
+        if self.chat is None or self.chat.state not in ("ACTIVE", "MIGRATING") or self.peer_sock is None:
+            self._emit(
+                "spam_demo_finished",
+                user=self.name,
+                demo_id=run_id,
+                expected=SPAM_DEMO_MESSAGE_COUNT,
+                submitted=0,
+                cancelled=True,
+                reason="No active chat",
+            )
+            return
+        self._spam_demo_run = _SpamDemoRun(run_id)
+        self._emit(
+            "spam_demo_started",
+            user=self.name,
+            demo_id=run_id,
+            expected=SPAM_DEMO_MESSAGE_COUNT,
+        )
+        self.events.put(("spam-demo-step", run_id))
+
+    def _step_spam_demo(self, run_id: int) -> None:
+        run = self._spam_demo_run
+        if run is None or run.run_id != run_id:
+            return
+        self._spam_demo_timer = None
+        if (
+            self.chat is None
+            or self.chat.state not in ("ACTIVE", "MIGRATING")
+            or self.peer_sock is None
+        ):
+            self._finish_spam_demo(cancelled=True, reason="Chat ended")
+            return
+        if not self._say(f"msg {run.next_number}", demo_id=run_id):
+            self._finish_spam_demo(cancelled=True, reason="A message could not be submitted")
+            return
+        run.submitted += 1
+        if run.submitted == SPAM_DEMO_MESSAGE_COUNT:
+            self._finish_spam_demo(cancelled=False, reason=None)
+            return
+        run.next_number += 1
+        timer = threading.Timer(
+            SPAM_DEMO_STEP_S,
+            self.events.put,
+            args=(("spam-demo-step", run_id),),
+        )
+        timer.daemon = True
+        self._spam_demo_timer = timer
+        timer.start()
+
+    def _finish_spam_demo(self, *, cancelled: bool, reason: str | None) -> None:
+        run, self._spam_demo_run = self._spam_demo_run, None
+        timer, self._spam_demo_timer = self._spam_demo_timer, None
+        if timer is not None:
+            timer.cancel()
+        if run is not None:
+            self._emit(
+                "spam_demo_finished",
+                user=self.name,
+                demo_id=run.run_id,
+                expected=SPAM_DEMO_MESSAGE_COUNT,
+                submitted=run.submitted,
+                cancelled=cancelled,
+                reason=reason,
+            )
+
+    def _start_flood_demo(self, request: _FloodStartRequest) -> None:
+        def reply(accepted: bool, reason: str) -> None:
+            try:
+                request.reply.put_nowait((accepted, reason))
+            except queue.Full:
+                return
+
+        if request.cancelled.is_set() or self._stop.is_set():
+            reply(False, "The request was cancelled")
+            return
+        if request.mode not in ("conn", "garbage"):
+            reply(False, "Only connection and garbage modes are available")
+            return
+        if self._flood_demo_run is not None:
+            reply(False, "A flood demo is already running")
+            return
+        endpoint = self.listen_addr
+        listener = self.listener
+        if (
+            self.chat is None
+            or self.chat.state != "ACTIVE"
+            or self.chat.exposed_owner != self.name
+            or listener is None
+            or endpoint is None
+            or endpoint[0] != "127.0.0.1"
+            or endpoint not in self.pool
+            or self._stray_pool is None
+        ):
+            reply(False, "No active exposed chat endpoint")
+            return
+        try:
+            bound = listener.getsockname()[:2]
+        except OSError:
+            reply(False, "No active exposed chat endpoint")
+            return
+        if bound != endpoint:
+            reply(False, "The exposed endpoint changed")
+            return
+
+        run = _FloodDemoRun(request.run_id, request.mode, endpoint)
+        worker = threading.Thread(
+            target=self._run_flood_demo,
+            args=(run,),
+            name=f"showcase-flood-{self.name.lower()}",
+            daemon=True,
+        )
+        run.worker = worker
+        self._flood_demo_run = run
+        try:
+            worker.start()
+        except RuntimeError:
+            self._flood_demo_run = None
+            reply(False, "The local flood demo could not start")
+            return
+        self._emit(
+            "flood_demo_started",
+            user=self.name,
+            demo_id=request.run_id,
+            mode=request.mode,
+        )
+        reply(True, "")
+
+    def _run_flood_demo(self, run: _FloodDemoRun) -> None:
+        run.attempted, run.opened = run_showcase_flood(
+            run.endpoint[1], run.mode, run.cancelled
+        )
+        run.finished = True
+        self.events.put(
+            (
+                "flood-demo-finished",
+                (
+                    run.run_id,
+                    run.mode,
+                    run.attempted,
+                    run.opened,
+                    run.cancelled.is_set(),
+                    run.reason,
+                ),
+            )
+        )
+
+    def _finish_flood_demo(self, result: tuple) -> None:
+        run = self._flood_demo_run
+        run_id, mode, attempted, opened, cancelled, reason = result
+        if run is None or run.run_id != run_id:
+            return
+        self._flood_demo_run = None
+        self._emit(
+            "flood_demo_finished",
+            user=self.name,
+            demo_id=run_id,
+            mode=mode,
+            attempted=attempted,
+            opened=opened,
+            cancelled=cancelled,
+            reason=reason,
+        )
+
+    def _cancel_flood_demo(self, reason: str) -> None:
+        run = self._flood_demo_run
+        if run is not None and not run.finished:
+            run.reason = reason
+            run.cancelled.set()
 
     def _drain_ready(self) -> None:
         """Handle events already queued, so a move can land between spam messages."""
@@ -343,25 +597,30 @@ class ClientApp:
         self._emit("request_answered", user=self.name, action="declined", peer=_name)
         print("declined")
 
-    def _say(self, text: str) -> None:
+    def _say(self, text: str, *, demo_id: int | None = None) -> bool:
         if self.chat is None or self.chat.state == "ENDED" or self.peer_sock is None:
             print("no chat")
-            return
+            return False
         try:
             body = text.encode("utf-8")
             take_text(body)
             frame = self.chat.seal(MsgType.MSG, body)
             if frame is not None:
                 send_msg(self.peer_sock, frame)
-            self._emit(
-                "message",
-                user=self.name,
-                sender=self.name,
-                text=text,
-                sequence=self.chat.record.send_seq,
-            )
-        except ProtocolError as exc:
+        except (OSError, ProtocolError) as exc:
             print(f"not sent: {exc}")
+            return False
+        message = {
+            "user": self.name,
+            "sender": self.name,
+            "direction": "sent",
+            "text": text,
+            "sequence": self.chat.record.send_seq,
+        }
+        if demo_id is not None:
+            message["demo_id"] = demo_id
+        self._emit("message", **message)
+        return True
 
     def _spam(self, count: int) -> None:
         """Send msg 1 .. msg N. A move in the middle has to keep every number."""
@@ -542,6 +801,7 @@ class ClientApp:
             "message",
             user=self.name,
             sender=peer,
+            direction="received",
             text=text,
             sequence=self.chat.record.recv_seq if self.chat is not None else 0,
         )
@@ -710,6 +970,7 @@ class ClientApp:
 
     def _disarm_exposed(self) -> None:
         """Stop the old endpoint's accept loop while a move is in progress."""
+        self._cancel_flood_demo("The exposed endpoint is moving")
         self._expose_gen += 1
         self.monitor = None
         self.scorer = None
@@ -840,6 +1101,8 @@ class ClientApp:
 
     def _finish_local(self, text: str) -> bytes | None:
         """Drop the chat keys and return S1 so the server can be told."""
+        self._finish_spam_demo(cancelled=True, reason="Chat ended")
+        self._cancel_flood_demo("Chat ended")
         s1 = None
         had_chat = self.chat is not None
         if self.chat is not None:
@@ -885,6 +1148,9 @@ class ClientApp:
         return sock, addr
 
     def _close(self) -> None:
+        self._cancel_flood_demo("Client stopped")
+        if self._spam_demo_timer is not None:
+            self._spam_demo_timer.cancel()
         for sock in (self.peer_sock, self.listener, None if self.server is None else self.server.sock):
             if sock is None:
                 continue
@@ -892,6 +1158,20 @@ class ClientApp:
                 sock.close()
             except OSError:
                 pass
+        run = self._flood_demo_run
+        if run is not None and run.worker is not None:
+            run.worker.join(timeout=1.5)
+            if run.finished:
+                self._finish_flood_demo(
+                    (
+                        run.run_id,
+                        run.mode,
+                        run.attempted,
+                        run.opened,
+                        run.cancelled.is_set(),
+                        run.reason,
+                    )
+                )
 
 
 def load_profile(name: str, path: Path):

@@ -35,12 +35,38 @@ type DemoEvent = {
   u?: number;
   p?: number;
   score?: number;
+  demoId?: number;
+  mode?: string;
+  expected?: number;
+  submitted?: number;
+  received?: number;
+  attempted?: number;
+  opened?: number;
+  cancelled?: boolean;
+  direction?: "sent" | "received";
+};
+
+type DemoRun = {
+  id: number;
+  kind: "spam" | "flood";
+  status: string;
+  user: string | null;
+  peer?: string;
+  mode?: "conn" | "garbage";
+  expected?: number;
+  submitted?: number;
+  received?: number;
+  attempted?: number;
+  opened?: number;
+  cancelled?: boolean;
+  reason?: string | null;
 };
 
 type BridgeState = {
   users: DemoUser[];
   lastEventId: number;
   events: DemoEvent[];
+  demo: DemoRun | null;
 };
 
 const names = ["Alice", "Bob"] as const;
@@ -95,9 +121,49 @@ function eventLabel(event: DemoEvent): string {
       return `${event.user}'s move was aborted; the prior session was retained`;
     case "migration_ignored":
       return `${event.user} ignored a competing move notice`;
+    case "spam_demo_started":
+      return `${event.user} started the 200-message numbered stream`;
+    case "spam_demo_progress":
+      return `The peer received ${event.received} of ${event.expected} numbered messages`;
+    case "spam_demo_sending_finished":
+      return `Python submitted ${event.submitted} messages; ${event.received} reached the peer`;
+    case "spam_demo_completed":
+      return `${event.received} of ${event.expected} numbered messages were received`;
+    case "spam_demo_cancelled":
+      return `The numbered stream stopped · ${event.received} of ${event.submitted} received`;
+    case "spam_demo_incomplete":
+      return `The numbered stream ended early · ${event.received} of ${event.submitted} received`;
+    case "flood_demo_started":
+      return `${event.user} started the local ${event.mode} flood demo`;
+    case "flood_demo_finished":
+      return `Local flood ${event.cancelled ? "stopped" : "finished"} · ${event.opened} of ${event.attempted} connections opened`;
     default:
       return "Live protocol event";
   }
+}
+
+function demoStatusText(demo: DemoRun | null): string {
+  if (!demo) return "No demo has run in this session.";
+  if (demo.kind === "spam") {
+    const received = demo.received ?? 0;
+    const submitted = demo.submitted ?? 0;
+    if (demo.status === "completed") return `Complete · Python reports ${received}/${demo.expected} messages received by the peer.`;
+    if (demo.status === "delivery_pending") return `Delivery pending · ${submitted} submitted, ${received} received so far.`;
+    if (demo.status === "running" || demo.status === "queued") return `Running · ${submitted}/${demo.expected} submitted, ${received}/${demo.expected} received.`;
+    if (demo.status === "cancelled") return `Stopped · ${submitted} submitted, ${received} received${demo.reason ? ` · ${demo.reason}` : ""}.`;
+    if (demo.status === "incomplete") return `Incomplete · ${submitted} submitted, ${received} received${demo.reason ? ` · ${demo.reason}` : ""}.`;
+    return demo.reason ?? "The stream did not start.";
+  }
+  if (demo.status === "running" || demo.status === "starting") {
+    return `Running · ${demo.mode === "conn" ? "connection" : "garbage-frame"} traffic to the active local endpoint.`;
+  }
+  if (demo.status === "completed") {
+    return `Finished · ${demo.opened} of ${demo.attempted} local connections opened.`;
+  }
+  if (demo.status === "cancelled") {
+    return `Stopped · ${demo.opened} of ${demo.attempted} local connections opened${demo.reason ? ` · ${demo.reason}` : ""}.`;
+  }
+  return demo.reason ?? "The local flood demo did not start.";
 }
 
 function eventTime(value: string): string {
@@ -119,6 +185,7 @@ async function post(path: string, body: Record<string, string>): Promise<void> {
 export default function ShowcasePage() {
   const [users, setUsers] = useState<DemoUser[]>([]);
   const [events, setEvents] = useState<DemoEvent[]>([]);
+  const [demo, setDemo] = useState<DemoRun | null>(null);
   const [selectedUser, setSelectedUser] = useState<string>("Alice");
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(true);
@@ -132,10 +199,11 @@ export default function ShowcasePage() {
       if (!response.ok) throw new Error("Python bridge is not responding");
       const state = (await response.json()) as BridgeState;
       setUsers(state.users);
+      setDemo(state.demo);
       setEvents((current) => {
         const byId = new Map(current.map((event) => [event.id, event]));
         for (const event of state.events) byId.set(event.id, event);
-        return [...byId.values()].sort((left, right) => left.id - right.id).slice(-250);
+        return [...byId.values()].sort((left, right) => left.id - right.id).slice(-500);
       });
       setOnline(true);
     } catch {
@@ -155,9 +223,9 @@ export default function ShowcasePage() {
         setEvents((current) =>
           current.some((existing) => existing.id === event.id)
             ? current
-            : [...current, event].slice(-250),
+            : [...current, event].slice(-500),
         );
-        void refresh();
+        if (event.type !== "message" && event.type !== "risk_sample") void refresh();
       } catch {
         setError("A live event could not be decoded.");
       }
@@ -178,7 +246,9 @@ export default function ShowcasePage() {
     ? selectedUser
     : activeUsers[0]?.name ?? selectedUser;
   const composerUser = byName[activeSelection];
-  const transcript = events.filter((event) => event.type === "message" && event.user === activeSelection);
+  const transcript = events.filter((event) => event.type === "message" && event.direction === "received");
+  const demoActive = demo !== null && ["queued", "starting", "running", "delivery_pending"].includes(demo.status);
+  const spamActive = demo?.kind === "spam" && demoActive;
   const activity = [...events]
     .filter((event) => event.type !== "message" && event.type !== "risk_sample")
     .slice(-8)
@@ -422,7 +492,7 @@ export default function ShowcasePage() {
                 <select
                   id="sender"
                   value={activeSelection}
-                  disabled={activeUsers.length === 0 || busy !== null}
+                  disabled={activeUsers.length === 0 || busy !== null || spamActive}
                   onChange={(event) => setSelectedUser(event.target.value)}
                 >
                   {activeUsers.map((user) => <option key={user.name} value={user.name}>{user.name}</option>)}
@@ -434,12 +504,12 @@ export default function ShowcasePage() {
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 placeholder={activeUsers.length ? "Write a message…" : "A live session is needed to chat"}
-                disabled={activeUsers.length === 0 || busy !== null}
+                disabled={activeUsers.length === 0 || busy !== null || spamActive}
               />
               <button
                 className="send-button"
                 type="submit"
-                disabled={!draft.trim() || activeUsers.length === 0 || busy !== null}
+                disabled={!draft.trim() || activeUsers.length === 0 || busy !== null || spamActive}
                 aria-label="Send message"
               >
                 <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -500,6 +570,44 @@ export default function ShowcasePage() {
                 <p>Migration and end controls become available after a peer session is established.</p>
               </div>
             )}
+            <div className="demo-divider" />
+            <div className="demo-controls">
+              <p className="section-kicker">LIVE TRAFFIC DEMOS</p>
+              <h3>Numbered message stream</h3>
+              <p className="demo-copy">
+                Send 200 real numbered messages through the selected Python client. Migration remains available while they are in flight.
+              </p>
+              <button
+                className="button button-primary button-wide"
+                disabled={activeUsers.length !== 2 || busy !== null || demoActive}
+                onClick={() => void act("spam-demo", "/api/spam", { user: activeSelection })}
+              >
+                {spamActive ? "Sending numbered messages…" : "Send 200 numbered messages"}
+              </button>
+              <p className="demo-status" aria-live="polite">{demoStatusText(demo)}</p>
+
+              <h3 className="demo-subheading">Bounded local flood demo</h3>
+              <p className="demo-warning" role="note">
+                Local attack demo only. Fixed short traffic targets the active exposed chat endpoint on this machine; no host or port can be entered.
+              </p>
+              <div className="button-row demo-actions">
+                <button
+                  className="button button-secondary"
+                  disabled={activeUsers.length !== 2 || busy !== null || demoActive}
+                  onClick={() => void act("flood-conn", "/api/flood", { mode: "conn" })}
+                >
+                  Connection traffic
+                </button>
+                <button
+                  className="button button-secondary"
+                  disabled={activeUsers.length !== 2 || busy !== null || demoActive}
+                  onClick={() => void act("flood-garbage", "/api/flood", { mode: "garbage" })}
+                >
+                  Garbage frames
+                </button>
+              </div>
+              <p className="demo-caption">Fixed 10 attempts/second for at most 3 seconds. Risk and migration results appear only when Python reports them.</p>
+            </div>
           </section>
 
           <section className="panel risk-panel">

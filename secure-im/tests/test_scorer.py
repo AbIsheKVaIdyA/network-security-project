@@ -81,6 +81,7 @@ def test_disarming_exposed_listener_stops_its_accept_loop():
     app.monitor = Monitor()
     app.scorer = RiskScorer()
     app._stray_pool = None
+    app._flood_demo_run = None
     app.name = "Alice"
     app.chat = SimpleNamespace(
         state="ACTIVE",

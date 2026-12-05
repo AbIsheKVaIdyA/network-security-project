@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from client import showcase_bridge
+from client import client_app, showcase_bridge
 from client.showcase_bridge import LOOPBACK, ShowcaseBridge
 
 
@@ -33,6 +33,7 @@ def live_bridge(monkeypatch):
 
     pools = {"Alice": ports(8), "Bob": ports(8)}
     monkeypatch.setattr(showcase_bridge, "load_registry", lambda _path: publics)
+    monkeypatch.setattr(client_app, "SPAM_DEMO_STEP_S", 0.02)
     monkeypatch.setattr(
         showcase_bridge,
         "load_profile",
@@ -89,6 +90,21 @@ def test_bridge_rejects_untrusted_origins_and_extra_fields(live_bridge):
     with pytest.raises(HTTPError) as response:
         urlopen(request, timeout=3)
     assert response.value.code == 403
+    with pytest.raises(HTTPError) as response:
+        _post(live_bridge, "/api/spam", {"user": "Alice"})
+    assert response.value.code == 409
+    with pytest.raises(HTTPError) as response:
+        _post(live_bridge, "/api/flood", {"mode": "conn"})
+    assert response.value.code == 409
+    with pytest.raises(HTTPError) as response:
+        _post(live_bridge, "/api/flood", {"mode": "replay"})
+    assert response.value.code == 400
+    with pytest.raises(HTTPError) as response:
+        _post(live_bridge, "/api/flood", {"mode": "conn", "port": 6100})
+    assert response.value.code == 400
+    with pytest.raises(HTTPError) as response:
+        _post(live_bridge, "/api/spam", {"user": "Alice", "count": 1})
+    assert response.value.code == 400
 
 
 def test_http_controls_drive_real_chat_migration_and_end(live_bridge):
@@ -116,9 +132,44 @@ def test_http_controls_drive_real_chat_migration_and_end(live_bridge):
     )
     assert not any(event["type"] == "migration_started" for event in bridge.events_after(0))
 
+    started_at = time.monotonic()
+    _, spam = _post(bridge, "/api/spam", {"user": "Alice"})
+    assert time.monotonic() - started_at < 1
+    demo_id = spam["demoId"]
+    with pytest.raises(HTTPError) as response:
+        _post(bridge, "/api/spam", {"user": "Bob"})
+    assert response.value.code == 409
+    _wait_for(
+        lambda: len(
+            [
+                event
+                for event in bridge.events_after(0)
+                if event["type"] == "message" and event.get("demoId") == demo_id
+            ]
+        )
+        >= 8
+    )
     _post(bridge, "/api/migrate", {"user": "Alice"})
-    _wait_for(lambda: any(event["type"] == "migration_completed" for event in bridge.events_after(0)))
-    assert any(event["type"] == "migration_started" for event in bridge.events_after(0))
+    _wait_for(lambda: bridge.state()["demo"]["status"] == "completed", timeout=8)
+    demo = bridge.state()["demo"]
+    assert demo["submitted"] == demo["received"] == demo["expected"] == 200
+    assert any(event["type"] == "migration_completed" for event in bridge.events_after(0))
+    sent = [
+        event
+        for event in bridge.events_after(0)
+        if event["type"] == "message" and event.get("demoId") == demo_id
+    ]
+    received = [
+        event
+        for event in bridge.events_after(0)
+        if event["type"] == "message"
+        and event.get("direction") == "received"
+        and event.get("sender") == "Alice"
+        and event.get("text", "").startswith("msg ")
+    ]
+    assert len(sent) == 200
+    assert {event["text"] for event in sent} == {f"msg {number}" for number in range(1, 201)}
+    assert {event["text"] for event in received} == {f"msg {number}" for number in range(1, 201)}
 
     _post(bridge, "/api/end", {"user": "Bob"})
     _wait_for(lambda: all(user["phase"] == "ready" for user in bridge.state()["users"]))
@@ -128,3 +179,99 @@ def test_http_controls_drive_real_chat_migration_and_end(live_bridge):
     for forbidden in ("private_key", "send_keys", "recv_keys", "k_mig", "master"):
         assert forbidden not in state_text
         assert forbidden not in event_text
+
+
+def test_flood_demo_uses_live_endpoint_and_reports_python_risk(live_bridge):
+    bridge = live_bridge
+    _post(bridge, "/api/connect", {"user": "Alice"})
+    _post(bridge, "/api/connect", {"user": "Bob"})
+    _wait_for(lambda: all(user["phase"] == "ready" for user in bridge.state()["users"]))
+    _post(bridge, "/api/request", {"user": "Alice", "peer": "Bob"})
+    _wait_for(lambda: bridge.state()["users"][1]["phase"] == "incoming")
+    _post(bridge, "/api/accept", {"user": "Bob"})
+    _wait_for(lambda: all(user["phase"] == "chatting" for user in bridge.state()["users"]))
+
+    _, result = _post(bridge, "/api/flood", {"mode": "conn"})
+    demo_id = result["demoId"]
+    with pytest.raises(HTTPError) as response:
+        _post(bridge, "/api/flood", {"mode": "garbage"})
+    assert response.value.code == 409
+
+    _wait_for(
+        lambda: any(
+            event["type"] == "flood_demo_finished" and event.get("demoId") == demo_id
+            for event in bridge.events_after(0)
+        ),
+        timeout=6,
+    )
+    _wait_for(
+        lambda: any(
+            event["type"] == "risk_sample"
+            and max(event.get("c", 0), event.get("i", 0), event.get("u", 0)) > 0
+            for event in bridge.events_after(0)
+        ),
+        timeout=4,
+    )
+    demo = bridge.state()["demo"]
+    assert demo["kind"] == "flood"
+    assert demo["status"] in {"completed", "cancelled"}
+    assert 0 < demo["attempted"] <= 30
+    assert 0 <= demo["opened"] <= demo["attempted"]
+    assert "port" not in demo and "host" not in demo
+    flood_started = next(
+        event
+        for event in bridge.events_after(0)
+        if event["type"] == "flood_demo_started" and event.get("demoId") == demo_id
+    )
+    assert flood_started["user"] in {"Alice", "Bob"}
+    assert any(
+        event["type"] == "risk_sample" and event["user"] == flood_started["user"]
+        for event in bridge.events_after(0)
+    )
+
+    _post(bridge, "/api/end", {"user": "Bob"})
+    _wait_for(lambda: all(user["phase"] == "ready" for user in bridge.state()["users"]))
+
+
+def test_flood_demo_cancels_when_its_endpoint_moves(live_bridge):
+    bridge = live_bridge
+    _post(bridge, "/api/connect", {"user": "Alice"})
+    _post(bridge, "/api/connect", {"user": "Bob"})
+    _wait_for(lambda: all(user["phase"] == "ready" for user in bridge.state()["users"]))
+    _post(bridge, "/api/request", {"user": "Alice", "peer": "Bob"})
+    _wait_for(lambda: bridge.state()["users"][1]["phase"] == "incoming")
+    _post(bridge, "/api/accept", {"user": "Bob"})
+    _wait_for(lambda: all(user["phase"] == "chatting" for user in bridge.state()["users"]))
+
+    _, result = _post(bridge, "/api/flood", {"mode": "garbage"})
+    demo_id = result["demoId"]
+    _wait_for(
+        lambda: any(
+            event["type"] == "flood_demo_started" and event.get("demoId") == demo_id
+            for event in bridge.events_after(0)
+        )
+    )
+    owner = next(
+        event["user"]
+        for event in bridge.events_after(0)
+        if event["type"] == "flood_demo_started" and event.get("demoId") == demo_id
+    )
+    _post(bridge, "/api/migrate", {"user": owner})
+    _wait_for(
+        lambda: any(
+            event["type"] == "flood_demo_finished"
+            and event.get("demoId") == demo_id
+            and event.get("cancelled") is True
+            for event in bridge.events_after(0)
+        )
+    )
+    _wait_for(
+        lambda: any(
+            event["type"] == "migration_completed" for event in bridge.events_after(0)
+        )
+    )
+    assert bridge.state()["demo"]["status"] == "cancelled"
+    assert bridge.state()["demo"]["reason"] == "The exposed endpoint is moving"
+
+    _post(bridge, "/api/end", {"user": "Bob"})
+    _wait_for(lambda: all(user["phase"] == "ready" for user in bridge.state()["users"]))
