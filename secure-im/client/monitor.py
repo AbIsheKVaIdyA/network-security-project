@@ -3,16 +3,23 @@
 c counts new connections that are not the authenticated peer.
 i counts invalid frames. u counts connections that send no valid first
 frame within 2 seconds. A chat message that opens correctly never
-touches these counters. p is how full the accept queue is.
+touches these counters. p measures bounded queued work and busy workers.
 """
 
 from __future__ import annotations
 
 import socket
 import threading
+import time
 from dataclasses import dataclass
 
-from common.timers import FIRST_FRAME_TIMEOUT_S, WARMUP_CONN_CAP
+from common.timers import (
+    FIRST_FRAME_TIMEOUT_S,
+    PROCESSING_DELAY_CAP_S,
+    STRAY_QUEUE_CAP,
+    STRAY_WORKER_COUNT,
+    WARMUP_CONN_CAP,
+)
 from common.transport import PeerClosed, recv_msg
 from common.errors import ProtocolError
 
@@ -28,15 +35,19 @@ class Sample:
 
 
 class Monitor:
-    """Counters for a single exposed listener. roll() starts the next second."""
+    """Counters and bounded-work pressure for one exposed listener."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._c = 0
         self._i = 0
         self._u = 0
-        self._open = 0
+        self._queued = 0
+        self._busy_workers = 0
+        self._oldest_queued_at: float | None = None
         self.accept_cap = WARMUP_CONN_CAP
+        self.queue_cap = STRAY_QUEUE_CAP
+        self.worker_cap = STRAY_WORKER_COUNT
 
     def on_new_conn(self, is_expected_peer: bool) -> None:
         """A TCP accept. The peer's resume dial is not an attack."""
@@ -55,30 +66,40 @@ class Monitor:
         with self._lock:
             self._u += 1
 
-    def set_open(self, count: int) -> None:
-        """How many stranger connections are being held. This is the pressure input."""
+    def set_workload(
+        self, queued: int, busy_workers: int, oldest_queued_at: float | None = None
+    ) -> None:
+        """Update queued work, busy workers, and the oldest task's enqueue time."""
         with self._lock:
-            self._open = max(0, count)
+            self._queued = max(0, queued)
+            self._busy_workers = max(0, busy_workers)
+            self._oldest_queued_at = oldest_queued_at
 
     def pressure(self) -> float:
-        """Queue fill in [0, 1]. One accept thread, so fill is the whole signal.
+        """Maximum of queue fill, busy-worker share, and normalized wait, in [0, 1].
 
-        # DESIGN CHOICE: G6. Pressure is the max of accept-queue fill and
-        # busy-worker share. The client has one accept thread, so the
-        # share is the same fill: open stranger sockets divided by the cap.
+        The report does not specify how processing delay maps to [0, 1];
+        the oldest queued task reaches full pressure after two seconds.
         """
         with self._lock:
-            cap = max(1, self.accept_cap)
-            return min(1.0, self._open / cap)
+            return self._pressure_locked()
 
     def roll(self) -> Sample:
         """Return this second's counts and start the next second at zero."""
         with self._lock:
-            sample = Sample(self._c, self._i, self._u, min(1.0, self._open / max(1, self.accept_cap)))
+            sample = Sample(self._c, self._i, self._u, self._pressure_locked())
             self._c = 0
             self._i = 0
             self._u = 0
             return sample
+
+    def _pressure_locked(self) -> float:
+        queued = self._queued / max(1, self.queue_cap)
+        busy = self._busy_workers / max(1, self.worker_cap)
+        delay = 0.0
+        if self._oldest_queued_at is not None:
+            delay = max(0.0, time.monotonic() - self._oldest_queued_at) / PROCESSING_DELAY_CAP_S
+        return min(1.0, max(queued, busy, delay))
 
 
 def note_peer_frame(monitor: Monitor | None, opened: object) -> None:

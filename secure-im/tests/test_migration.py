@@ -226,6 +226,143 @@ def test_bad_proof_keeps_the_old_epoch(identities):
         right.close()
 
 
+def test_dial_failure_before_rekey_restores_old_session_and_queue(identities):
+    alice, bob, left, right, _alice_move, bob_move = _pair(identities)
+    closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed.bind(("127.0.0.1", 0))
+    unavailable = closed.getsockname()[:2]
+    closed.close()
+    try:
+        bob.state = "MIGRATING"
+        assert bob.seal(MsgType.MSG, b"queued before failed dial") is None
+        with pytest.raises(MigrationFailed, match="DROP resume: closed"):
+            bob_move.complete_as_dialer(unavailable, 1)
+        assert bob.state == "ACTIVE"
+        assert bob.epoch == 0
+        for frame in bob.flush_out_queue():
+            send_msg(right, frame, timeout=2)
+        _expect_text(left, alice, "queued before failed dial")
+        _send_text(left, alice, "old endpoint remains usable")
+        _expect_text(right, bob, "old endpoint remains usable")
+    finally:
+        left.close()
+        right.close()
+
+
+def test_unused_listener_expires_without_an_ack(identities, monkeypatch):
+    import time
+    import client.migration as migration
+
+    monkeypatch.setattr(migration, "UNUSED_LISTENER_TIMEOUT_S", 0.05)
+    alice, bob, left, right, alice_move, _bob_move = _pair(identities)
+    try:
+        notice = alice_move.begin("manual")
+        send_msg(left, notice, timeout=2)
+        opened = bob.open_frame(recv_msg(right, 2))
+        assert opened is not None and opened[0] == MsgType.MIGRATE_NOTICE
+        listener = alice_move.listener
+        assert listener is not None
+        deadline = time.monotonic() + 1.0
+        while alice.state == "MIGRATING" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert alice.state == "ACTIVE"
+        assert alice_move.listener is None
+        assert alice_move.new_addr is None
+        assert listener.fileno() == -1
+        _send_text(left, alice, "old endpoint survived")
+        _expect_text(right, bob, "old endpoint survived")
+    finally:
+        left.close()
+        right.close()
+
+
+def test_failure_after_rekey_restores_both_old_sessions_and_queued_data(identities, monkeypatch):
+    alice, bob, left, right, alice_move, bob_move = _pair(identities)
+    bob_result: dict = {}
+    try:
+        notice = alice_move.begin("manual")
+        alice.seal(MsgType.MSG, b"queued-a")
+        send_msg(left, notice, timeout=2)
+        opened = bob.open_frame(recv_msg(right, 2))
+        assert opened is not None and opened[0] == MsgType.MIGRATE_NOTICE
+        bob_move.prepare_follow()
+        bob.seal(MsgType.MSG, b"queued-b")
+        ack = bob.seal(MsgType.MIGRATE_ACK, body_ack(bob.record.recv_seq))
+        assert ack is not None
+        send_msg(right, ack, timeout=2)
+        opened_ack = alice.open_frame(recv_msg(left, 2))
+        assert opened_ack is not None and opened_ack[0] == MsgType.MIGRATE_ACK
+
+        old_alice = (
+            alice.record.handle,
+            alice.record.send_keys,
+            alice.record.recv_keys,
+            alice.record.send_seq,
+            alice.record.recv_seq,
+        )
+        old_bob = (
+            bob.record.handle,
+            bob.record.send_keys,
+            bob.record.recv_keys,
+            bob.record.send_seq,
+            bob.record.recv_seq,
+        )
+
+        def fail_after_rekey(_sock, _last):
+            raise MigrationFailed("forced post-rekey failure")
+
+        monkeypatch.setattr(alice_move, "_send_missing_and_done", fail_after_rekey)
+
+        def dial() -> None:
+            try:
+                bob_result["sock"] = bob_move.complete_as_dialer(alice_move.new_addr, 1)
+            except MigrationFailed as exc:
+                bob_result["error"] = exc
+
+        thread = threading.Thread(target=dial)
+        thread.start()
+        assert alice_move.listener is not None
+        alice_move.listener.settimeout(2)
+        accepted, _addr = alice_move.listener.accept()
+        with pytest.raises(MigrationFailed, match="forced post-rekey failure"):
+            alice_move.complete_as_mover(accepted)
+        thread.join(timeout=3)
+
+        assert not thread.is_alive()
+        assert isinstance(bob_result.get("error"), MigrationFailed)
+        assert alice.state == bob.state == "ACTIVE"
+        assert alice.epoch == bob.epoch == 0
+        assert (
+            alice.record.handle,
+            alice.record.send_keys,
+            alice.record.recv_keys,
+            alice.record.send_seq,
+            alice.record.recv_seq,
+        ) == old_alice
+        assert (
+            bob.record.handle,
+            bob.record.send_keys,
+            bob.record.recv_keys,
+            bob.record.send_seq,
+            bob.record.recv_seq,
+        ) == old_bob
+
+        for frame in alice.flush_out_queue():
+            send_msg(left, frame, timeout=2)
+        for frame in bob.flush_out_queue():
+            send_msg(right, frame, timeout=2)
+        _expect_text(right, bob, "queued-a")
+        _expect_text(left, alice, "queued-b")
+        _send_text(left, alice, "old stream remains usable")
+        _expect_text(right, bob, "old stream remains usable")
+    finally:
+        left.close()
+        right.close()
+        for controller in (alice_move, bob_move):
+            if controller.listener is not None:
+                controller.listener.close()
+
+
 def test_initiator_move_wins_when_both_start(identities):
     alice, bob, left, right, alice_move, bob_move = _pair(identities)
     try:

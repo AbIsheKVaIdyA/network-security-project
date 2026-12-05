@@ -148,6 +148,14 @@ def test_replayed_login_is_rejected(server, identities, caplog):
         sock.close()
 
 
+def test_replay_login_demo_script_uses_only_the_local_server(server, identities, monkeypatch, capsys):
+    from attack import replay_login
+
+    monkeypatch.setattr(replay_login, "SERVER_PORT", server.port)
+    replay_login.replay_login("Alice", identities["Alice"])
+    assert "replayed AUTH rejected after a fresh challenge" in capsys.readouterr().out
+
+
 def test_duplicate_login_keeps_the_first_session(server, identities, caplog):
     caplog.set_level(logging.INFO, logger="secureim.server")
     first = login("127.0.0.1", server.port, "Alice", identities["Alice"], Rng())

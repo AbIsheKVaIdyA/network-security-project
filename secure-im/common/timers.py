@@ -47,6 +47,11 @@ WARMUP_S = 30.0
 WARMUP_CONN_CAP = 20
 WARMUP_INVALID_CAP = 10
 WARMUP_TIMEOUT_CAP = 10
+STRAY_QUEUE_CAP = 20
+STRAY_WORKER_COUNT = 5
+# DESIGN CHOICE: the report's processing-delay signal has no numeric mapping.
+# Map a queued task's wait linearly to full pressure over this interval.
+PROCESSING_DELAY_CAP_S = 2.0
 
 # Section 13 scoring. R >= 0.6 in 2 of the last 3 windows triggers a move.
 # Pressure can add at most 0.25. The baseline updates only when R < 0.3.

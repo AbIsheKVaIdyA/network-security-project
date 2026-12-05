@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
+
+import pytest
 
 from attack.flood import burst
 from client.monitor import Monitor, Sample, classify_stray, note_peer_frame
 from client.scorer import MoveBudget, RiskScorer, anomaly
 from common.record import A2B, B2A, DirKeys, RecordLayer
 from common.codec import MsgType
+from common.transport import recv_msg
 
 
 def _quiet(scorer: RiskScorer, count: int) -> None:
@@ -43,6 +47,80 @@ def test_pressure_alone_stays_under_the_line():
     for _ in range(3):
         assert scorer.update(Sample(0, 0, 0, 1.0)) == 0.25
     assert scorer.should_move() is False
+
+
+def test_pressure_tracks_queue_and_worker_workload():
+    monitor = Monitor()
+    monitor.queue_cap = 10
+    monitor.worker_cap = 4
+    monitor.set_workload(2, 1)
+    assert monitor.pressure() == 0.25
+    assert monitor.roll().p == 0.25
+    monitor.set_workload(10, 2)
+    assert monitor.roll().p == 1.0
+
+
+def test_processing_delay_contributes_bounded_pressure():
+    monitor = Monitor()
+    monitor.set_workload(0, 0, time.monotonic() - 1.0)
+    assert monitor.pressure() == pytest.approx(0.5, abs=0.01)
+    assert monitor.roll().p == pytest.approx(0.5, abs=0.01)
+    monitor.set_workload(0, 0, time.monotonic() - 3.0)
+    assert monitor.pressure() == 1.0
+
+
+def test_disarming_exposed_listener_stops_its_accept_loop():
+    from types import SimpleNamespace
+
+    from client.client_app import ClientApp
+
+    app = ClientApp.__new__(ClientApp)
+    app._stop = threading.Event()
+    app.event_handler = None
+    app._expose_gen = 1
+    app.monitor = Monitor()
+    app.scorer = RiskScorer()
+    app._stray_pool = None
+    app.name = "Alice"
+    app.chat = SimpleNamespace(
+        state="ACTIVE",
+        epoch=0,
+        exposed_owner="Alice",
+        live_endpoint=None,
+        flush_out_queue=lambda: [],
+    )
+    app.controller = SimpleNamespace(begin=lambda _reason: b"notice", new_addr=("127.0.0.1", 6200))
+    app.budget = MoveBudget()
+    app_peer, peer = socket.socketpair()
+    app.peer_sock = app_peer
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    app.listener = listener
+    app.listen_addr = listener.getsockname()[:2]
+    app.chat.live_endpoint = app.listen_addr
+    old_addr = app.listen_addr
+    thread = threading.Thread(target=app._accept_exposed, args=(listener, 1))
+    thread.start()
+    old_monitor = app.monitor
+    app._on_move("manual")
+    assert recv_msg(peer, 1) == b"notice"
+    assert listener.fileno() == -1
+    with pytest.raises(OSError):
+        socket.create_connection(old_addr, timeout=0.1)
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert app.monitor is None
+    assert old_monitor is not None
+    assert old_monitor.roll().c == 0
+    app._move_aborted()
+    assert app.listen_addr == old_addr
+    assert app.listener is not None and app.listener.fileno() >= 0
+    app._stop.set()
+    app._disarm_exposed()
+    app.listener.close()
+    app_peer.close()
+    peer.close()
 
 
 def test_warmup_hard_cap_moves_and_does_not_learn_the_flood():
@@ -174,6 +252,72 @@ def test_connection_burst_on_loopback_asks_for_a_move():
         stop.set()
         listener.close()
         thread.join(timeout=2)
+
+
+def test_replay_burst_sends_only_a_length_prefixed_local_frame():
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    frame = b"\x00\x00\x00\x04junk"
+    received: list[bytes] = []
+
+    def accept_frame() -> None:
+        sock, _addr = listener.accept()
+        with sock:
+            sock.settimeout(1)
+            received.append(sock.recv(32))
+
+    thread = threading.Thread(target=accept_frame)
+    thread.start()
+    try:
+        assert burst("127.0.0.1", listener.getsockname()[1], 1, "replay", frame) == 1
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert received == [frame]
+    finally:
+        listener.close()
+
+
+def test_eve_proxy_relays_one_bounded_loopback_connection(monkeypatch):
+    from attack import eve_proxy
+
+    echo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    echo.bind(("127.0.0.1", 0))
+    echo.listen(1)
+    echo_port = echo.getsockname()[1]
+    monkeypatch.setattr(eve_proxy, "SERVER_PORT", echo_port)
+
+    port_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    port_probe.bind(("127.0.0.1", 0))
+    proxy_port = port_probe.getsockname()[1]
+    port_probe.close()
+
+    def echo_once() -> None:
+        conn, _addr = echo.accept()
+        with conn:
+            data = conn.recv(64)
+            conn.sendall(data)
+        echo.close()
+
+    echo_thread = threading.Thread(target=echo_once)
+    proxy_result: dict = {}
+
+    def proxy_once() -> None:
+        proxy_result["bytes"] = eve_proxy.relay_once(proxy_port, 2.0, 100)
+
+    echo_thread.start()
+    proxy_thread = threading.Thread(target=proxy_once)
+    proxy_thread.start()
+    try:
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=1) as client:
+            client.sendall(b"hello")
+            assert client.recv(64) == b"hello"
+        proxy_thread.join(timeout=3)
+        echo_thread.join(timeout=1)
+        assert not proxy_thread.is_alive()
+        assert proxy_result["bytes"] == 10
+    finally:
+        echo.close()
 
 
 def test_flood_refuses_a_non_local_host():
