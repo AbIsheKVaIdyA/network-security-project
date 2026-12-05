@@ -17,13 +17,16 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
 
 from client.chat_session import ChatSession, take_text
-from client.handshake_login import ServerChannel, login
+from client.handshake_login import LoginFailed, ServerChannel, login
 from client.handshake_p2p import (
     HandshakeRejected,
     S1Ticket,
@@ -51,8 +54,25 @@ from common.messages import (
     parse_user_list,
 )
 from common.rng import Rng
-from common.timers import HANDSHAKE_TIMEOUT_S, RESUME_ABORT_S, S1_EXPIRY_S, WARMUP_CONN_CAP
+from common.timers import (
+    HANDSHAKE_TIMEOUT_S,
+    RESUME_ABORT_S,
+    S1_EXPIRY_S,
+    STRAY_QUEUE_CAP,
+    STRAY_WORKER_COUNT,
+    WARMUP_CONN_CAP,
+)
 from common.transport import PeerClosed, recv_msg, send_msg
+
+
+@dataclass
+class _StrayPool:
+    work: queue.Queue[socket.socket]
+    monitor: Monitor
+    generation: int
+    busy: int = 0
+    enqueued_at: deque[float] = field(default_factory=deque)
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class ClientApp:
@@ -65,6 +85,9 @@ class ClientApp:
         host: str,
         port: int,
         rng: Rng,
+        *,
+        external_control: bool = False,
+        event_handler: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
         self.name = name
         self.private_key = private_key
@@ -73,6 +96,8 @@ class ClientApp:
         self.host = host
         self.port = port
         self.rng = rng
+        self.external_control = external_control
+        self.event_handler = event_handler
         self.events: queue.Queue = queue.Queue()
         self.server: ServerChannel | None = None
         self.chat: ChatSession | None = None
@@ -86,8 +111,7 @@ class ClientApp:
         self.monitor: Monitor | None = None
         self.scorer: RiskScorer | None = None
         self.budget = MoveBudget()
-        self._stray = 0
-        self._stray_lock = threading.Lock()
+        self._stray_pool: _StrayPool | None = None
         self._expose_gen = 0
         self.schedule_period = 120.0
         self.stream: list[int] = []
@@ -96,23 +120,58 @@ class ClientApp:
         self._stop = threading.Event()
 
     def run(self) -> None:
-        self.server = login(self.host, self.port, self.name, self.private_key, self.rng)
-        # Blocking reads. Sends do not change this timeout.
+        try:
+            self.server = login(self.host, self.port, self.name, self.private_key, self.rng)
+        except (LoginFailed, OSError, ProtocolError) as exc:
+            self._emit("connection_failed", user=self.name, reason=type(exc).__name__)
+            return
         self.server.sock.settimeout(None)
         print(f"logged in as {self.name}")
+        self._emit("connected", user=self.name)
         print("commands: /list  /chat <name>  /accept  /decline  /move  /spam 200  /check 200  /end  /quit")
         threading.Thread(target=self._read_server, name="server-reader", daemon=True).start()
-        threading.Thread(target=self._read_stdin, name="stdin", daemon=True).start()
+        if not self.external_control:
+            threading.Thread(target=self._read_stdin, name="stdin", daemon=True).start()
         threading.Thread(target=self._scheduler, name="scheduler", daemon=True).start()
         threading.Thread(target=self._risk_loop, name="risk", daemon=True).start()
-        while not self._stop.is_set():
-            self._dispatch(self.events.get())
-        self._close()
+        try:
+            while not self._stop.is_set():
+                try:
+                    self._dispatch(self.events.get(timeout=0.1))
+                except queue.Empty:
+                    continue
+        finally:
+            self._close()
+            self._emit("disconnected", user=self.name)
+
+    def submit_command(self, command: str) -> bool:
+        """Queue one supported CLI command for the session-owning thread."""
+        if not self.external_control or self._stop.is_set():
+            return False
+        self.events.put(("line", command))
+        return True
+
+    def submit_message(self, text: str) -> bool:
+        """Queue chat text without interpreting it as a CLI command."""
+        if not self.external_control or self._stop.is_set():
+            return False
+        self.events.put(("message-out", text))
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.events.put(("eof", ""))
+
+    def _emit(self, kind: str, **data: object) -> None:
+        if self.event_handler is not None:
+            self.event_handler(kind, data)
 
     def _dispatch(self, item: tuple) -> None:
         kind, data = item
         if kind == "line":
             self._on_line(data)
+        elif kind == "message-out":
+            self._say(data)
         elif kind == "server":
             self._on_server(data)
         elif kind == "peer":
@@ -122,6 +181,8 @@ class ClientApp:
                 self._peer_lost()
         elif kind == "move":
             self._on_move(data)
+        elif kind == "move-timeout":
+            self._move_aborted()
         elif kind == "eof":
             self._stop.set()
 
@@ -158,6 +219,15 @@ class ClientApp:
                 continue
             sample = monitor.roll()
             score = scorer.update(sample)
+            self._emit(
+                "risk_sample",
+                user=self.name,
+                c=sample.c,
+                i=sample.i,
+                u=sample.u,
+                p=sample.p,
+                score=score,
+            )
             print(f"RISK c={sample.c} i={sample.i} u={sample.u} p={sample.p:.2f} R={score:.2f}")
             if chat.state != "ACTIVE" or not scorer.should_move():
                 continue
@@ -246,6 +316,7 @@ class ClientApp:
             return
         assert self.listen_addr is not None
         self._server_send(MsgType.CHAT_REQ, body_chat_req(peer, addr[0], addr[1]))
+        self._emit("request_sent", user=self.name, peer=peer)
         print(f"request sent to {peer}")
 
     def _accept(self) -> None:
@@ -259,6 +330,7 @@ class ClientApp:
             return
         _name, req_id = self.pending
         self._server_send(MsgType.ACCEPT, body_accept(req_id, addr[0], addr[1]))
+        self._emit("request_answered", user=self.name, action="accepted", peer=_name)
         print("accept sent")
 
     def _decline(self) -> None:
@@ -268,6 +340,7 @@ class ClientApp:
         _name, req_id = self.pending
         self.pending = None
         self._server_send(MsgType.DECLINE, body_decline(req_id))
+        self._emit("request_answered", user=self.name, action="declined", peer=_name)
         print("declined")
 
     def _say(self, text: str) -> None:
@@ -280,6 +353,13 @@ class ClientApp:
             frame = self.chat.seal(MsgType.MSG, body)
             if frame is not None:
                 send_msg(self.peer_sock, frame)
+            self._emit(
+                "message",
+                user=self.name,
+                sender=self.name,
+                text=text,
+                sequence=self.chat.record.send_seq,
+            )
         except ProtocolError as exc:
             print(f"not sent: {exc}")
 
@@ -321,8 +401,17 @@ class ClientApp:
             windows = ",".join(f"{value:.2f}" for value in self.scorer.windows()) if self.scorer else ""
             score = self.scorer.last_r if self.scorer else 0.0
             print(f"MOVE reason=risk R={score:.2f} windows=[{windows}]")
+        if self.chat.exposed_owner == self.name:
+            self._suspend_exposed_listener()
         send_msg(self.peer_sock, frame)
         assert self.controller.new_addr is not None
+        self._emit(
+            "migration_started",
+            user=self.name,
+            reason=reason,
+            port=self.controller.new_addr[1],
+            epoch=self.chat.epoch + 1,
+        )
         print(f"MOVE reason={reason} port={self.controller.new_addr[1]}")
 
     def _begin_end(self) -> None:
@@ -331,6 +420,7 @@ class ClientApp:
             return
         send_msg(self.peer_sock, self.chat.seal(MsgType.END, b""))
         self.ending = True
+        self._emit("ending", user=self.name)
 
     def _on_server(self, payload: bytes) -> None:
         assert self.server is not None
@@ -341,18 +431,24 @@ class ClientApp:
         msg_type, body = opened
         if msg_type == MsgType.USER_LIST:
             names = parse_user_list(body)
+            self._emit("user_list", user=self.name, users=names)
             print("ready: " + (", ".join(names) if names else "(none)"))
             return
         if msg_type == MsgType.CHAT_NOTIFY:
             requester, req_id = parse_notify(body)
             self.pending = (requester, req_id)
+            self._emit("incoming_request", user=self.name, peer=requester)
             print(f"incoming chat from {requester}. type /accept or /decline")
             return
         if msg_type == MsgType.CHAT_REFUSED:
-            print(f"refused by {parse_refused(body)}")
+            peer = parse_refused(body)
+            self._emit("request_refused", user=self.name, peer=peer)
+            print(f"refused by {peer}")
             return
         if msg_type == MsgType.CANCEL:
-            print(f"request {parse_cancel_notice(body).hex()} cancelled")
+            req_id = parse_cancel_notice(body)
+            self._emit("request_canceled", user=self.name)
+            print(f"request {req_id.hex()} cancelled")
             self.pending = None
             return
         if msg_type == MsgType.CHAT_OK:
@@ -371,6 +467,7 @@ class ClientApp:
         self.pending = None
         peer_pub = self.publics.get(peer)
         if peer_pub is None:
+            self._emit("chat_failed", user=self.name, peer=peer)
             print("DROP CHAT_OK: unknown peer")
             return
         sock: socket.socket | None = None
@@ -383,6 +480,7 @@ class ClientApp:
                 )
             elif role == ROLE_RESPONDER:
                 if self.listener is None:
+                    self._emit("chat_failed", user=self.name, peer=peer)
                     print("DROP CHAT_OK: no listener")
                     return
                 self.listener.settimeout(S1_EXPIRY_S)
@@ -395,16 +493,20 @@ class ClientApp:
                     sock, ticket, self.private_key, peer_pub, self.pool, self.rng
                 )
             else:
+                self._emit("chat_failed", user=self.name, peer=peer)
                 print("DROP CHAT_OK: bad role")
                 return
         except (HandshakeRejected, OSError, ProtocolError) as exc:
+            self._emit("chat_failed", user=self.name, peer=peer)
             print(f"handshake failed: {exc}")
             if sock is not None:
                 sock.close()
             return
+        sock.settimeout(None)
         self.chat = session
         self.controller = MigrationController(session, self.rng)
         self.controller.on_message = self._deliver_chat
+        self.controller.on_listener_timeout = lambda: self.events.put(("move-timeout", None))
         # The live port is the one the initiator dialed: the responder's listener.
         if role == ROLE_INITIATOR:
             session.live_endpoint = (host, port)
@@ -421,6 +523,7 @@ class ClientApp:
             name="peer-reader",
             daemon=True,
         ).start()
+        self._emit("chat_ready", user=self.name, peer=peer)
         print(f"chat ready with {peer}")
         self._arm_exposed()
 
@@ -435,6 +538,13 @@ class ClientApp:
             if number.isdigit():
                 self.stream.append(int(number))
         peer = self.chat.peer if self.chat is not None else "?"
+        self._emit(
+            "message",
+            user=self.name,
+            sender=peer,
+            text=text,
+            sequence=self.chat.record.recv_seq if self.chat is not None else 0,
+        )
         print(f"{peer}: {text}")
 
     def _on_peer(self, payload: bytes) -> None:
@@ -483,9 +593,13 @@ class ClientApp:
             return
         # The frame is already counted. Ignoring it still keeps the sequence aligned.
         if self.controller.notice_action() == "ignore":
+            self._emit("migration_ignored", user=self.name, epoch=epoch)
             print("DROP notice: initiator move wins")
             return
+        self._emit("migration_notice", user=self.name, port=port, epoch=epoch)
         self.controller.prepare_follow()
+        if self.chat.exposed_owner == self.name:
+            self._suspend_exposed_listener()
         ack = self.chat.seal(MsgType.MIGRATE_ACK, body_ack(self.chat.record.recv_seq))
         if ack is None:
             return
@@ -494,6 +608,7 @@ class ClientApp:
             sock = self.controller.complete_as_dialer((host, port), epoch)
         except MigrationFailed as exc:
             print(f"move failed: {exc.reason}")
+            self._move_aborted()
             return
         self._adopt(sock, keep_listener=False)
         port_now = self.chat.live_endpoint[1] if self.chat and self.chat.live_endpoint else port
@@ -510,6 +625,7 @@ class ClientApp:
             if self.chat.state == "MIGRATING":
                 self.controller.abandon()
             print(f"move failed: {exc}")
+            self._move_aborted()
             return
         self._adopt(sock, keep_listener=True)
         port_now = self.chat.live_endpoint[1] if self.chat and self.chat.live_endpoint else 0
@@ -547,10 +663,19 @@ class ClientApp:
         if self.chat is not None:
             for frame in self.chat.flush_out_queue():
                 send_msg(sock, frame)
+        if self.chat is not None and self.chat.epoch > 0:
+            self._emit(
+                "migration_completed",
+                user=self.name,
+                port=self.chat.live_endpoint[1] if self.chat.live_endpoint else 0,
+                epoch=self.chat.epoch,
+            )
         self._arm_exposed()
 
     def _arm_exposed(self) -> None:
         """Watch the listener only while this client owns the exposed port."""
+        if self._stray_pool is not None:
+            self._disarm_exposed()
         self._expose_gen += 1
         if self.chat is None or self.listener is None or self.chat.exposed_owner != self.name:
             self.monitor = None
@@ -567,12 +692,66 @@ class ClientApp:
         except OSError:
             pass
         generation = self._expose_gen
+        pool = _StrayPool(queue.Queue(maxsize=STRAY_QUEUE_CAP), self.monitor, generation)
+        self._stray_pool = pool
+        for _ in range(STRAY_WORKER_COUNT):
+            threading.Thread(
+                target=self._stray_worker,
+                args=(pool,),
+                name="stray-worker",
+                daemon=True,
+            ).start()
         threading.Thread(
             target=self._accept_exposed,
             args=(self.listener, generation),
             name="exposed-accept",
             daemon=True,
         ).start()
+
+    def _disarm_exposed(self) -> None:
+        """Stop the old endpoint's accept loop while a move is in progress."""
+        self._expose_gen += 1
+        self.monitor = None
+        self.scorer = None
+        pool, self._stray_pool = self._stray_pool, None
+        if pool is not None:
+            with pool.lock:
+                while True:
+                    try:
+                        sock = pool.work.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._drop_stray(sock)
+                    pool.work.task_done()
+                pool.enqueued_at.clear()
+                pool.monitor.set_workload(0, pool.busy)
+
+    def _suspend_exposed_listener(self) -> None:
+        self._disarm_exposed()
+        if self.listener is not None:
+            try:
+                self.listener.close()
+            except OSError:
+                pass
+            self.listener = None
+            self.listen_addr = None
+
+    def _move_aborted(self) -> None:
+        """Resume queued chat and monitoring on the still-live old endpoint."""
+        if self.chat is None or self.chat.state != "ACTIVE":
+            return
+        self._emit("migration_aborted", user=self.name, epoch=self.chat.epoch)
+        if self.peer_sock is not None:
+            for frame in self.chat.flush_out_queue():
+                send_msg(self.peer_sock, frame)
+        if self.chat.exposed_owner == self.name and self._stray_pool is None:
+            if self.listener is None and self.chat.live_endpoint is not None:
+                try:
+                    self.listener, self.listen_addr = open_listener([self.chat.live_endpoint])
+                except (OSError, ProtocolError) as exc:
+                    print(f"move failed: old listener could not be restored: {exc}")
+                    return
+            self._arm_exposed()
 
     def _accept_exposed(self, listener: socket.socket, generation: int) -> None:
         while not self._stop.is_set() and generation == self._expose_gen:
@@ -583,42 +762,63 @@ class ClientApp:
                 continue
             except OSError:
                 return
-            self._take_stray(sock)
+            self._take_stray(sock, generation)
 
-    def _take_stray(self, sock: socket.socket) -> None:
-        monitor = self.monitor
-        if monitor is None:
+    def _take_stray(self, sock: socket.socket, generation: int) -> None:
+        pool = self._stray_pool
+        if pool is None or pool.generation != generation or generation != self._expose_gen:
             sock.close()
             return
         # The source address is not consulted. Any socket here is not the peer.
-        monitor.on_new_conn(False)
-        with self._stray_lock:
-            self._stray += 1
-            open_now = self._stray
-            cap = monitor.accept_cap
-        monitor.set_open(open_now)
-        if open_now > cap:
+        pool.monitor.on_new_conn(False)
+        rejected = False
+        with pool.lock:
+            if pool.busy + pool.work.qsize() >= pool.monitor.accept_cap:
+                rejected = True
+            else:
+                try:
+                    pool.work.put_nowait(sock)
+                except queue.Full:
+                    rejected = True
+                else:
+                    pool.enqueued_at.append(time.monotonic())
+                    oldest = pool.enqueued_at[0] if pool.enqueued_at else None
+                    pool.monitor.set_workload(pool.work.qsize(), pool.busy, oldest)
+        if rejected:
             self._drop_stray(sock)
-            return
-        threading.Thread(target=self._hold_stray, args=(sock,), name="stray", daemon=True).start()
 
-    def _hold_stray(self, sock: socket.socket) -> None:
-        try:
-            if self.monitor is not None:
-                classify_stray(self.monitor, sock)
-        finally:
-            self._drop_stray(sock)
+    def _stray_worker(self, pool: _StrayPool) -> None:
+        while not self._stop.is_set() and pool.generation == self._expose_gen:
+            with pool.lock:
+                if pool.generation != self._expose_gen:
+                    return
+                try:
+                    sock = pool.work.get_nowait()
+                except queue.Empty:
+                    sock = None
+                if sock is not None:
+                    pool.enqueued_at.popleft()
+                    pool.busy += 1
+                    oldest = pool.enqueued_at[0] if pool.enqueued_at else None
+                    pool.monitor.set_workload(pool.work.qsize(), pool.busy, oldest)
+            if sock is None:
+                self._stop.wait(0.05)
+                continue
+            try:
+                classify_stray(pool.monitor, sock)
+            finally:
+                self._drop_stray(sock)
+                with pool.lock:
+                    pool.busy -= 1
+                    oldest = pool.enqueued_at[0] if pool.enqueued_at else None
+                    pool.monitor.set_workload(pool.work.qsize(), pool.busy, oldest)
+                pool.work.task_done()
 
     def _drop_stray(self, sock: socket.socket) -> None:
         try:
             sock.close()
         except OSError:
             pass
-        with self._stray_lock:
-            self._stray = max(0, self._stray - 1)
-            open_now = self._stray
-        if self.monitor is not None:
-            self.monitor.set_open(open_now)
 
     def _peer_lost(self) -> None:
         if self.chat is None or self.chat.state == "ENDED":
@@ -626,6 +826,7 @@ class ClientApp:
         if self.controller is None:
             self._notify_server_end(self._finish_local("peer closed"))
             return
+        self._emit("fallback_started", user=self.name, epoch=self.chat.epoch + 1)
         try:
             sock = self.controller.on_cut()
         except MigrationFailed as exc:
@@ -640,10 +841,13 @@ class ClientApp:
     def _finish_local(self, text: str) -> bytes | None:
         """Drop the chat keys and return S1 so the server can be told."""
         s1 = None
+        had_chat = self.chat is not None
         if self.chat is not None:
             s1 = self.chat.s1
             if self.chat.state != "ENDED":
                 self.chat.erase()
+        if had_chat:
+            self._emit("chat_ended", user=self.name)
         self.chat = None
         self.controller = None
         self.monitor = None

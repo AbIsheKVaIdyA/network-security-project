@@ -142,9 +142,9 @@ secure-im/
     monitor.py              Monitor: per-second c, i, u, p counters
     scorer.py               RiskScorer: baselines, z-scores, R, 2-of-3 rule
   attack/
-    eve_proxy.py            on-path TCP proxy: log, flip, inject, replay, cut
-    flood.py                connection, garbage and replay floods
-    replay_login.py         record and replay a login
+    eve_proxy.py            one bounded loopback relay to the local IM server
+    flood.py                bounded local connection, garbage and frame replay
+    replay_login.py         replay a local login exchange against the server
   tests/
     test_crypto.py  test_record.py  test_broker.py  test_handshakes.py  test_migration.py  test_scorer.py
 ```
@@ -433,20 +433,20 @@ Split rule: Abhishek owns crypto, handshakes and migration. Naitik owns transpor
 - **Quick test:** run `flood.py` against the exposed endpoint and watch the per-second R log.
 
 ### M7: Evidence, report, rehearsal (Dec 5 to 6)
-- Capture a Wireshark file for each test, take screenshots, write up, and do two timed demo runs.
+- The README contains live Wireshark capture steps and a per-test capture checklist. No capture artifacts are checked in yet; this environment's tcpdump could not open `/dev/bpf0`, so collect actual loopback captures during rehearsal with capture privileges. Do not synthesize packets as evidence.
 
 ---
 
 ## 4. Test and demo plan (matches Sec 15)
 
-**Tooling for Eve.** Write `attack/eve_proxy.py`, a TCP relay that sits on path. For a test run, point a client's server address (or Bob's advertised endpoint) at the proxy port instead of the real one. That models "Eve controls the network" without any raw-packet tricks. Proxy modes: `log`, `flip:N` (flip one bit in frame N), `inject` (send a garbage frame), `replay:N` (resend frame N later), `drop`, and `cut` (close both sides). `attack/flood.py` provides `conn` (open sockets, send nothing), `garbage` (random length-prefixed bytes) and `replay` (resend captured frames) floods at a set rate.
+**Local demo tools.** `attack/eve_proxy.py` relays one connection from `127.0.0.1` to the fixed project server at `127.0.0.1:5000`; it does not parse or alter frames and stops after 30 seconds or 256 KiB. Start it with `python -m attack.eve_proxy`, then point the client at `--host 127.0.0.1 --port 5001`. `attack/replay_login.py` creates one valid exchange against the local server, then replays its HELLO/AUTH and expects a fresh challenge followed by rejection. `attack/flood.py` is restricted to loopback chat demo ports 6100–6307, 50 connections per second, and 10 seconds; its `replay` mode requires a captured, length-prefixed frame as hex. None of these tools accepts an arbitrary remote target.
 
 Logging: give every program a `--verbose` flag that prints one line per decision, for example `DROP frame: bad tag`, `DROP frame: seq 7 expected 9`, `MOVE reason=risk R=0.83 windows=[0.71,0.83,0.12]`. These lines are your proof on screen.
 
 | # | Test | How to stage it | What proves it |
 |---|---|---|---|
 | 1 | Wrong-key login | Trudy runs the client as "Alice" with Trudy's private key | Server log: `AUTH fail: bad signature for Alice`, connection closed, Alice still OFFLINE |
-| 2 | Replayed login | Proxy records Alice's HELLO and AUTH, then `replay_login.py` replays them on a new connection | Server sends a fresh ChanID, N_S and g^s, the old signature does not verify, and the attempt is rejected |
+| 2 | Replayed login | Run `python -m attack.replay_login --name Alice` against the local server | Server sends a fresh ChanID, N_S and g^s, the old signature does not verify, and the attempt is rejected |
 | 3 | Tampered handshake | Proxy flips a bit in g^x (M1), in g^y (M2) or in a signature (M2/M3) | MAC1 fails, or the signature verify fails; the handshake aborts and no keys are created |
 | 4 | DH range check | Proxy (or a test client) sends y = 1 or y = p-1 | `dh_check` rejection in the log |
 | 5 | Bit flip in chat | `flip:N` on a MSG frame | Receiver: `DROP bad tag`, Seq unchanged, and the next real message still arrives |
@@ -458,10 +458,10 @@ Logging: give every program a `--verbose` flag that prints one line per decision
 | 11 | PENDING abuse (Trudy) | Trudy spams CHAT_REQ | Throttled after 5 per minute, and the 15 s timeout frees Bob |
 | 12 | Manual migration | `/move` during the numbered stream | Every message 1..N received once, in order; new port in the log |
 | 13 | Scheduled migration | Set the period to 20 s for the demo (120 s by default) | Several moves, no loss |
-| 14 | Cut fallback | Proxy `cut` mid-chat | Both compute the same successor, resume, and chat continues |
+| 14 | Cut fallback | Automated test closes both peer sockets mid-chat | Both compute the same successor, resume, and chat continues |
 | 15 | Risk: normal vs burst | Normal chat, then a 50-message valid burst | R stays near 0, no move |
 | 16 | Risk: connection flood | `flood.py conn` at 50/s at the exposed port | R goes to 1, a move happens in a few seconds, chat continues, the flood keeps hitting the old closed port |
-| 17 | Risk: garbage/replay flood | `flood.py garbage` or `replay` | Same as 16 |
+| 17 | Risk: garbage/replay flood | `flood.py garbage` or `flood.py replay --frame-hex <captured-frame>` | Same as 16 |
 | 18 | Repeated attacks | Restart the flood at each new port | Cooldown 15 s, then 30 s, and so on; max 6 moves in 5 min; accept limits tighten instead |
 | 19 | Unlinkability capture | Wireshark across two moves | No S1, no names, the handle changes, the notice is padded and opaque, and RESUME_REQ is 8 + 16 + 32 bytes |
 
@@ -502,14 +502,14 @@ Logging: give every program a `--verbose` flag that prints one line per decision
 | G3 | SetupHandle derivation, epoch handle derivation and RESUME proof inputs are not specified | As in the KDF snippet; include epoch and both nonces |
 | G4 | Lost-message recovery: MIGRATE_NOTICE carries the mover's lastSeq, but nothing carries the peer's lastSeq, so the mover does not know what to resend, and frames the peer sends between NOTICE and ACK make the notice value stale | Put the peer's last-received Seq in ACK, and have both sides state their last-received Seq in the first protected frame after resume (RESUME_DONE, plus a small reply from the mover); resend only what is missing |
 | G5 | Initial Seq value and padding size are not specified | Start at 1 (matches Sec 10); pad to a multiple of 256 bytes |
-| G6 | The scorer needs a minimum deviation: in quiet chat c, i and u are 0 with sd 0, so z is undefined; EWMA weight and "hard caps" are not given | sd floor of 1.0, EWMA alpha 0.1, keep the warm-up absolute thresholds as permanent hard caps; define p as the max of accept-queue fill and busy-worker share |
+| G6 | The scorer needs a minimum deviation: in quiet chat c, i and u are 0 with sd 0, so z is undefined; EWMA weight and "hard caps" are not given | sd floor of 1.0, EWMA alpha 0.1, keep the warm-up absolute thresholds as permanent hard caps; define p as the max of bounded application-queue fill, busy-worker share, and oldest queued-task delay normalized linearly over 2 s. The report does not specify the delay normalization, so 2 s is an implementation choice, not exact equivalence. |
 | G7 | "Recently used" endpoints (fallback skip list) and the cooldown reset rule are not defined | Skip the last 3 endpoints (both sides track the same history); reset the cooldown to 15 s after 5 min with no move |
 | G8 | Scheduled-move jitter amount, and who runs the schedule, are not given | Only the exposed-endpoint owner schedules; 120 s plus or minus 20 s |
 | G9 | E_A (requester's endpoint) is sent to Bob but never used in the base flow; non-mover's old listener closing is not described | Say E_A is kept for symmetry and future roles; each client closes any listener it no longer needs after a move |
 | G10 | Termination: Sec 10 text says both sides notify the server, but the diagram shows only Alice sending SESSION_END and the server forwarding it to Bob | Both send SESSION_END; the server handles it idempotently and forwards to the peer if it was not already received |
 | G11 | Lost server connection during a chat returns users to READY (Sec 8), but the P2P chat may still be running | Server sends SESSION_END to the peer; the client ends the chat (or, if you prefer, keep chatting and report the mismatch as an accepted limit) |
 | G12 | Duplicate login for an already logged-in user is not specified | Reject the second login while the first connection is alive |
-| G13 | "Per-source caps" (Sec 11) vs "no decision depends on source IP" (Sec 3) | Clarify: per-source caps limit resources only, never decide who someone is |
+| G13 | "Per-source caps" (Sec 11) vs "no decision depends on source IP or port" (Sec 3) | Retain a global unauthenticated-connection cap; per-source accounting would violate the hard rule against source-IP/port-dependent decisions |
 | G14 | Seeding from OS entropy (`random.seed()` uses `os.urandom`) and RSA-PSS salts (generated inside `cryptography`) both touch the OS CSPRNG | State it in the report: the OS source is used only for the one-time seed and inside the allowed RSA signature primitive; all protocol values come from the HMAC-wrapped `random` |
 | G15 | Wording: Sec 14 says "after the first setup message, neither S1 nor user names appear on the wire", but M1 itself does not carry S1 either (only a handle and MAC1) | Fine as is; just do not put S1 in M1 |
 

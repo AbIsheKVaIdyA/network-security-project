@@ -25,7 +25,9 @@ import hashlib
 import hmac
 import logging
 import socket
+import threading
 import time
+from dataclasses import dataclass
 
 from client.chat_session import ChatSession
 from client.handshake_p2p import open_listener
@@ -41,6 +43,7 @@ from common.timers import (
     SCHEDULED_JITTER_S,
     SCHEDULED_PERIOD_S,
     SKIP_RECENT_ENDPOINTS,
+    UNUSED_LISTENER_TIMEOUT_S,
 )
 from common.transport import PeerClosed, recv_msg, send_msg
 
@@ -58,6 +61,19 @@ class MigrationFailed(Exception):
         super().__init__(reason)
         self.reason = reason
         LOG.info(reason)
+
+
+@dataclass
+class _ResumeSnapshot:
+    handle: bytes
+    send_keys: DirKeys
+    recv_keys: DirKeys
+    send_seq: int
+    recv_seq: int
+    epoch: int
+    state: str
+    sent_buffer: dict[int, tuple[int, bytes]]
+    out_queue: list[tuple[int, bytes]]
 
 
 def body_notice(epoch: int, host: str, port: int, last_recv: int) -> bytes:
@@ -160,6 +176,9 @@ class MigrationController:
         self.new_addr: tuple[str, int] | None = None
         self.reason = ""
         self.on_message = None
+        self.on_listener_timeout = None
+        self._listener_timer: threading.Timer | None = None
+        self._resume_messages: list[bytes] | None = None
 
     def next_delay(self, period: float = SCHEDULED_PERIOD_S) -> float:
         """Seconds until the next scheduled move. Jitter comes from the process RNG."""
@@ -223,6 +242,10 @@ class MigrationController:
         assert self.new_addr is not None
         self.reason = reason
         self.session.state = "MIGRATING"
+        timer = threading.Timer(UNUSED_LISTENER_TIMEOUT_S, self._expire_listener, (self.listener,))
+        timer.daemon = True
+        self._listener_timer = timer
+        timer.start()
         epoch = self.session.epoch + 1
         frame = self.session.seal(
             MsgType.MIGRATE_NOTICE,
@@ -233,8 +256,29 @@ class MigrationController:
         LOG.info("MOVE reason=%s port=%s", reason, self.new_addr[1])
         return frame
 
+    def _expire_listener(self, listener: socket.socket | None) -> None:
+        if listener is None or self.listener is not listener or self.session.state != "MIGRATING":
+            return
+        try:
+            listener.close()
+        except OSError:
+            pass
+        self.listener = None
+        self.new_addr = None
+        self.reason = ""
+        self.session.state = "ACTIVE"
+        self._listener_timer = None
+        if self.on_listener_timeout is not None:
+            self.on_listener_timeout()
+
+    def _cancel_listener_timer(self) -> None:
+        if self._listener_timer is not None:
+            self._listener_timer.cancel()
+            self._listener_timer = None
+
     def abandon(self) -> None:
         """Drop our own listener because the initiator's move won."""
+        self._cancel_listener_timer()
         if self.listener is not None:
             try:
                 self.listener.close()
@@ -253,7 +297,9 @@ class MigrationController:
 
     def complete_as_mover(self, sock: socket.socket) -> None:
         """Accept the dialer's proof, install the epoch, and resend what they missed."""
-        rekeyed = False
+        self._cancel_listener_timer()
+        old_state = self._resume_snapshot()
+        self._resume_messages = []
         try:
             sock.settimeout(FIRST_FRAME_TIMEOUT_S)
             handle, n_dialer, proof = parse_resume_req(recv_msg(sock))
@@ -277,29 +323,30 @@ class MigrationController:
                 timeout=RESUME_ABORT_S,
             )
             self._rekey(epoch, n_mover, n_dialer)
-            rekeyed = True
             dialer_last = self._read_until_done(sock)
             self._send_missing_and_done(sock, dialer_last)
             self._succeed(self.new_addr, self.session.me)
+            self._commit_resume()
         except MigrationFailed:
             sock.close()
-            if not rekeyed:
-                self.abandon()
-            else:
-                self.session.erase()
+            self._rollback_resume(old_state)
+            self.abandon()
             raise
         except (ProtocolError, PeerClosed, OSError, ValueError) as exc:
             sock.close()
-            if not rekeyed:
-                self.abandon()
-            else:
-                self.session.erase()
+            self._rollback_resume(old_state)
+            self.abandon()
             raise MigrationFailed("DROP resume: closed") from exc
 
     def complete_as_dialer(self, addr: tuple[str, int], epoch: int) -> socket.socket:
         """Dial E', prove we still hold K_mig, and resend what the mover missed."""
-        sock = socket.create_connection(addr, timeout=RESUME_ABORT_S)
-        rekeyed = False
+        old_state = self._resume_snapshot()
+        try:
+            sock = socket.create_connection(addr, timeout=RESUME_ABORT_S)
+        except (OSError, ValueError) as exc:
+            self._rollback_resume(old_state)
+            raise MigrationFailed("DROP resume: closed") from exc
+        self._resume_messages = []
         try:
             sock.settimeout(RESUME_ABORT_S)
             n_dialer = self.rng.nonce()
@@ -313,25 +360,52 @@ class MigrationController:
             if not tag_ok(proof_response(self.session.k_mig, epoch, handle, n_dialer, n_mover), proof):
                 raise MigrationFailed("DROP resume: bad proof")
             self._rekey(epoch, n_mover, n_dialer)
-            rekeyed = True
             self._send_missing_and_done(sock, mover_last)
             self._read_until_done(sock)
             self._succeed(addr, self.session.peer)
+            self._commit_resume()
             return sock
         except MigrationFailed:
             sock.close()
-            if rekeyed:
-                self.session.erase()
-            elif self.session.state == "MIGRATING":
-                self.session.state = "ACTIVE"
+            self._rollback_resume(old_state)
             raise
         except (ProtocolError, PeerClosed, OSError, ValueError) as exc:
             sock.close()
-            if rekeyed:
-                self.session.erase()
-            elif self.session.state == "MIGRATING":
-                self.session.state = "ACTIVE"
+            self._rollback_resume(old_state)
             raise MigrationFailed("DROP resume: closed") from exc
+
+    def _resume_snapshot(self) -> _ResumeSnapshot:
+        record = self.session.record
+        return _ResumeSnapshot(
+            handle=record.handle,
+            send_keys=record.send_keys,
+            recv_keys=record.recv_keys,
+            send_seq=record.send_seq,
+            recv_seq=record.recv_seq,
+            epoch=self.session.epoch,
+            state=self.session.state,
+            sent_buffer=dict(self.session.sent_buffer),
+            out_queue=list(self.session.out_queue),
+        )
+
+    def _rollback_resume(self, snapshot: _ResumeSnapshot) -> None:
+        self.session.record.handle = snapshot.handle
+        self.session.record.send_keys = snapshot.send_keys
+        self.session.record.recv_keys = snapshot.recv_keys
+        self.session.record.send_seq = snapshot.send_seq
+        self.session.record.recv_seq = snapshot.recv_seq
+        self.session.epoch = snapshot.epoch
+        if snapshot.state == "MIGRATING":
+            self.session.state = "ACTIVE"
+        self.session.sent_buffer = snapshot.sent_buffer
+        self.session.out_queue = snapshot.out_queue
+        self._resume_messages = None
+
+    def _commit_resume(self) -> None:
+        messages, self._resume_messages = self._resume_messages or [], None
+        if self.on_message is not None:
+            for body in messages:
+                self.on_message(body)
 
     def on_cut(self) -> socket.socket:
         """The old connection died before the notice finished. Meet on the shared successor."""
@@ -426,8 +500,11 @@ class MigrationController:
             msg_type, body = opened
             if msg_type == MsgType.RESUME_DONE:
                 return parse_resume_done(body)
-            if msg_type == MsgType.MSG and self.on_message is not None:
-                self.on_message(body)
+            if msg_type == MsgType.MSG:
+                if self._resume_messages is not None:
+                    self._resume_messages.append(body)
+                elif self.on_message is not None:
+                    self.on_message(body)
         raise MigrationFailed("DROP resume: timeout")
 
     def _succeed(self, addr: tuple[str, int] | None, owner: str) -> None:

@@ -1,8 +1,38 @@
 # Secure IM with Moving-Target Defense
 
-CS 6349 project. The design is `docs/design_report.pdf`. The build order is `docs/BUILD_GUIDE.md`.
+CS 6349 project. The submitted design PDF was provided as an external attachment and is not present here as the verified submitted artifact. The tracked same-named `docs/design_report.pdf` has not been verified as that attachment and is not linked as authoritative. The build order is `docs/BUILD_GUIDE.md`.
+
+## Implementation and evidence status
+
+This README describes the implementation and does not claim exact equivalence with the report. The global unauthenticated-login cap is retained instead of a per-source cap because no decision may depend on source IP or port. Migration rollback, listener lifecycle, and localhost-only replay/proxy demos are implemented below; pressure includes an explicitly normalized processing-delay signal. No Wireshark capture artifacts are currently checked in; capture instructions are in Milestone M7.
 
 Python 3.11 or newer. RSA-PSS (signatures only) comes from the `cryptography` package. Everything else in the protocol is the Python standard library.
+
+## Live Next.js showcase
+
+The showcase in `frontend/` controls the real Python client and server. The bridge exposes only the connect, request/accept/decline, send, end, migrate, disconnect, state, and event-stream operations. It binds to `127.0.0.1`, validates the browser origin and request shape, and uses only the Alice/Bob loopback profiles. The browser never receives keys or protocol secrets. This is a local demo, not a deployed service.
+
+If the private demo keys do not exist yet, generate them once from `secure-im/` (this creates ignored private-key files in `keys/`):
+
+```bash
+python tools/genkeys.py
+```
+
+In the first terminal, start the Python bridge and its in-process secure-im server:
+
+```bash
+python -m client.showcase_bridge
+```
+
+In a second terminal, start the frontend:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:3000`. Connect Alice and Bob, request a chat from either client card, accept on the other card, then send a message or manually migrate/end the active session. Status, chat, risk samples, and migration entries come from the running Python clients. A production frontend bundle can be checked with `cd frontend && npm run build`; to run it locally, use `npm run start` while the Python bridge is running. Both processes remain loopback-only.
 
 ## Milestone M0: keys, group 14, RNG, crypto
 
@@ -105,7 +135,7 @@ Bob types `/spam 200`. Alice types `/move` while the numbers are arriving. When 
 
 ## Milestone M6: risk score
 
-The client that owns the exposed port counts, once a second, new connections (c), invalid frames (i), and connections that send nothing useful within 2 seconds (u). A chat message that opens is not counted. The score is R. Pressure can add at most 0.25, so a busy port alone does not move. R at or above 0.6 in 2 of the last 3 seconds asks for a move. The next risk move waits 15 seconds, and that wait doubles. At most 6 risk moves are allowed in 5 minutes. When a move is wanted and not allowed, the accept cap shrinks and the chat stays up. A new port starts its counters over. The cooldown does not.
+The client that owns the exposed port counts, once a second, new connections (c), invalid frames (i), and connections that send nothing useful within 2 seconds (u). A chat message that opens is not counted. Pressure p is the maximum of bounded application-queue fill, busy classifier-worker share, and oldest queued-task wait divided by 2 seconds (capped at 1). The two-second delay normalization is an implementation choice because the report does not specify a numeric mapping; it is not an exact reproduction of the report's processing-delay signal. Pressure is not the number of open stranger sockets. The score is R. Pressure can add at most 0.25, so workload alone does not move. R at or above 0.6 in 2 of the last 3 seconds asks for a move. The next risk move waits 15 seconds, and that wait doubles. At most 6 risk moves are allowed in 5 minutes. When a move is wanted and not allowed, the accept cap shrinks and the chat stays up. A new port starts its counters over. The cooldown does not.
 
 ```bash
 pytest tests/test_scorer.py -q
@@ -117,7 +147,13 @@ Bob prints `watching 127.0.0.1:<port>` when the chat starts. From `secure-im/`, 
 python -m attack.flood conn --port <port>
 ```
 
-Bob's log shows `RISK` lines climbing, then `MOVE reason=risk` and a new port. Messages typed during that still arrive. A second flood inside the cooldown prints `MOVE blocked: cooldown or budget`.
+Bob's log shows `RISK` lines climbing, then `MOVE reason=risk` and a new port. Messages typed during that still arrive. A second flood inside the cooldown prints `MOVE blocked: cooldown or budget`. `attack.flood` accepts only `127.0.0.1`, demo ports 6100–6307, at most 50 connections per second, and at most 10 seconds. Its `replay` mode sends one provided, length-prefixed captured frame to a new local connection:
+
+```bash
+python -m attack.flood replay --port <port> --frame-hex <length-prefixed-frame-hex>
+```
+
+The frame must come from this project's own demo. `conn`, `garbage`, and `replay` operate on loopback only.
 
 ## Milestone M7: demo scripts and design check
 
@@ -133,9 +169,11 @@ Clients are `python -m client.client_app --name Alice` and `--name Bob`. The who
 pytest -q
 ```
 
-`70` tests passed when this section was written. A passing test is the proof for the rows that have no separate program. The log line named in each row is what that test requires.
+The test suite checks the rows that have no separate program. A passing test is not a substitute for a live capture.
 
-Save one capture per row as `docs/captures/test-NN.pcapng` on the loopback interface (`lo0` on this Mac). Filter `tcp.port == 5000` for the server rows and `tcp.port >= 6100 && tcp.port <= 6307` for the chat rows. Follow the TCP stream as a hex dump. Chat bytes stay unreadable, and chat frames share one length. For row 19, open Statistics, then Conversations, and compare the first frame of each new connection: the 8-byte handle changes, and the frame has no S1 and no name.
+No `.pcapng` evidence is currently checked in. A loopback capture attempt in this environment failed because the process cannot open `/dev/bpf0`; capture privileges or a permitted Wireshark setup are required. Create `docs/captures/`, start Wireshark on the loopback interface (`lo0` on this Mac), use capture filter `tcp port 5000 or (tcp portrange 6100-6307)`, run the specific demo below, stop capture, and save it as `docs/captures/test-NN.pcapng`. Follow the TCP stream as a hex dump. Chat bytes stay unreadable, and chat frames share one length. For row 19, open Statistics, then Conversations, and compare the first frame of each new connection: the 8-byte handle changes, and the frame has no S1 and no name. Capture from the live demo; do not substitute generated or simulated packets.
+
+The local relay is limited to one connection, one loopback client, the fixed local server `127.0.0.1:5000`, 30 seconds, and 256 KiB. Start it with `python -m attack.eve_proxy`; connect a client using `--host 127.0.0.1 --port 5001`. It forwards bytes without interpreting them. For the login replay check, run the server and then `python -m attack.replay_login --name Alice` from another terminal; it creates a valid local login, then replays its HELLO/AUTH exchange and expects rejection after the server's fresh challenge.
 
 | # | File | What to show in the hex dump |
 |---|---|---|
@@ -358,7 +396,7 @@ Run this twice and time it. Terminal 1 is the server. Terminal 2 is Bob with `--
 
 ### Where the code and the design report differ
 
-These are the spots to mark in the report. The rest of Sections 1 to 15 matches the code: the login transcript, the DH range check, tag-then-direction-then-sequence, LIST with no endpoints, the 15 second PENDING timer, five requests a minute, S1 as a 16-byte token, the cheap M1 check, the two peer transcripts, migration proofs under the migration key, and the risk formula with the 30 second warm-up, the 0.6 / 2-of-3 rule, the doubling 15 second cooldown, and the cap of 6 moves in 5 minutes.
+The notes below identify implementation choices and known differences. They are not a claim of exact equivalence with every line of the report.
 
 The report leaves these open. The code fills them as follows.
 
@@ -366,17 +404,18 @@ The report leaves these open. The code fills them as follows.
 - The block counter inside the keystream is 4 bytes. Sequence numbers are 8 bytes. Protected plaintext is padded to a multiple of 256 bytes, and a chat line longer than 200 bytes is rejected. The header version is 1. Each TCP message has a 4-byte length.
 - The server listens on `127.0.0.1:5000`. Alice's pool is 6100–6107, Bob's is 6200–6207, and Trudy's is 6300–6307. A login read waits 5 seconds. At most 32 handshakes run at once.
 - Scheduled jitter is plus or minus 20 seconds, and only the exposed-endpoint owner acts on the timer. The fallback skips the last 3 endpoints. The cooldown returns to 15 seconds after 5 minutes with no move.
-- The score uses a deviation floor of 1 and an EWMA weight of 0.1. The warm-up caps (c above 20, i above 10, u above 10) stay in force after warm-up. Pressure is the share of open stranger sockets over the accept cap. There is one accept thread, so the score has no separate worker-delay term.
+- The score uses a deviation floor of 1 and an EWMA weight of 0.1. The warm-up caps (c above 20, i above 10, u above 10) stay in force after warm-up. Pressure is the maximum of bounded application-queue fill, busy classifier-worker share, and oldest queued-task delay normalized over a chosen 2-second cap. Kernel accept-queue occupancy is not available in portable Python.
 - The acknowledgment, the resume response, and RESUME_DONE each carry the sender's last received sequence. Frames the peer missed are resent before RESUME_DONE, under the new epoch keys, at their old sequence numbers. The epoch key is HMAC(master, `EPOCH`, the epoch, the mover's nonce, the dialer's nonce).
 - A second login is rejected while the first connection is still up (`AUTH fail: duplicate login for Alice`).
 - If a client's server socket closes, the server sends SESSION_END to the peer and returns both users to READY. That client process then stops.
 
-These sentences in the report are not what the code does.
+### Intentional deviation from the report
 
-- Section 11 asks for per-source caps on handshake floods. The cap of 32 is one global limit. It does not read the source address, which is the rule in Section 3.
-- Section 14 says the new listener closes after 5 seconds if unused. `UNUSED_LISTENER_TIMEOUT_S` is defined in `common/timers.py` and nothing reads it. The mover waits 5 seconds for the dialer only after the acknowledgment. A listener that never receives that acknowledgment is not closed by this timer.
-- Section 12 says a resume that fails within 5 seconds stays on the old endpoint. That holds only before the new epoch keys are installed. After those keys are installed, a failed resume erases the session.
-- Section 14 says the old listener never answers and just closes. Once the move finishes, the old listener is closed. Until then it still accepts, so the flood can be counted. It sends no redirect and no chat.
-- Section 13's demonstration includes a replay flood. `attack/flood.py` has `conn` and `garbage` only. `garbage` sends one fixed frame, not a captured chat frame. Replayed chat frames are `tests/test_record.py::test_replay_and_reorder_are_rejected`.
+- Section 11 asks for per-source caps on handshake floods. The implementation uses one global limit of 32 and never reads the source address. This is intentional and unavoidable under the project rule that no decision may depend on source IP or port.
 
-The build guide also names `attack/eve_proxy.py` and `attack/replay_login.py`. Those files are not in the tree. Rows 2, 3, 5, 6, 7, 8, and 14 above are the pytest checks that cover the same cases.
+### Resolved implementation gaps
+
+- The new listener closes after 5 seconds if no ACK/resume completes, including when no ACK arrives. The old exposed listening socket closes during a move and is rebound to its previous endpoint if the move aborts.
+- If resume fails before or after rekey, both peers restore the old record keys, handle, epoch, sequence counters, buffered messages, and queued chat; the old peer connection remains usable.
+- Pressure now measures bounded queue fill, busy classifier workers, and normalized oldest-task delay, not open stranger sockets. The 2-second delay normalization is an explicit mapping choice because the report gives no numeric mapping; pressure alone remains below the move threshold.
+- `attack/flood.py` supports connection, garbage, and bounded replay traffic. The new `attack/eve_proxy.py` is a one-client loopback relay to the local server; `attack/replay_login.py` replays only the local project's captured login exchange.
