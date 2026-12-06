@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type RiskSample = {
   c: number;
@@ -192,6 +192,12 @@ export default function ShowcasePage() {
   const [online, setOnline] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [account, setAccount] = useState<string | null>(null);
+  const [loginChoice, setLoginChoice] = useState<(typeof names)[number]>("Alice");
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [loginError, setLoginError] = useState("");
+  const pendingLogin = useRef<string | null>(null);
+  const loginAfterId = useRef(0);
 
   const refresh = useCallback(async () => {
     try {
@@ -237,6 +243,28 @@ export default function ShowcasePage() {
     };
   }, [refresh]);
 
+  useEffect(() => {
+    const pending = pendingLogin.current;
+    if (!pending || !loggingIn) return;
+    const relevant = events.filter(
+      (event) => event.user === pending && event.id > loginAfterId.current,
+    );
+    const connected = relevant.find((event) => event.type === "connected");
+    const failed = relevant.find((event) => event.type === "connection_failed");
+    if (connected && (!failed || connected.id > failed.id)) {
+      pendingLogin.current = null;
+      setSelectedUser(pending);
+      setAccount(pending);
+      setLoggingIn(false);
+      return;
+    }
+    if (failed && (!connected || failed.id > connected.id)) {
+      pendingLogin.current = null;
+      setLoggingIn(false);
+      setLoginError(failed.reason ?? "The action could not be completed.");
+    }
+  }, [events, loggingIn]);
+
   const byName = useMemo(
     () => Object.fromEntries(users.map((user) => [user.name, user])) as Record<string, DemoUser>,
     [users],
@@ -253,6 +281,39 @@ export default function ShowcasePage() {
     .filter((event) => event.type !== "message" && event.type !== "risk_sample")
     .slice(-8)
     .reverse();
+
+  async function logIn() {
+    const choice = loginChoice;
+    loginAfterId.current = events.reduce((max, event) => Math.max(max, event.id), 0);
+    pendingLogin.current = choice;
+    setLoggingIn(true);
+    setLoginError("");
+    try {
+      await post("/api/connect", { user: choice });
+      await refresh();
+    } catch (reason) {
+      pendingLogin.current = null;
+      setLoggingIn(false);
+      setLoginError(reason instanceof Error ? reason.message : "The action could not be completed.");
+    }
+  }
+
+  async function logOut() {
+    if (!account) return;
+    setBusy("logout");
+    setError("");
+    try {
+      await post("/api/disconnect", { user: account });
+      await refresh();
+      setAccount(null);
+      setLoggingIn(false);
+      setLoginError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The action could not be completed.");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function act(key: string, path: string, body: Record<string, string>) {
     setBusy(key);
@@ -369,6 +430,73 @@ export default function ShowcasePage() {
     );
   }
 
+  if (!account) {
+    return (
+      <main className="shell">
+        <header className="topbar">
+          <a className="brand" href="#" aria-label="Secure IM showcase home">
+            <span className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none">
+                <path d="M12 3.2 19 6v5.5c0 4.5-2.9 7.7-7 9.3-4.1-1.6-7-4.8-7-9.3V6l7-2.8Z" />
+                <path d="m9 12.1 2 2 4-4.3" />
+              </svg>
+            </span>
+            <span>secure<span className="brand-light">/</span>im</span>
+          </a>
+          <div className="topbar-right">
+            <span className={`local-badge ${online ? "is-live" : ""}`}>
+              <span className="local-dot" />
+              {online ? "Local bridge connected" : "Waiting for local bridge"}
+            </span>
+            <span className="local-only">127.0.0.1 only</span>
+          </div>
+        </header>
+        <section className="login-wrap">
+          <form
+            className="panel login-panel"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!loggingIn) void logIn();
+            }}
+          >
+            <p className="section-kicker">LOCAL IDENTITY</p>
+            <h1>Log in</h1>
+            <p className="intro-copy">Choose a demo profile. Login uses the existing local connect action.</p>
+            <label className="control-label" htmlFor="login-user">Profile</label>
+            <select
+              id="login-user"
+              className="control-select"
+              value={loginChoice}
+              disabled={loggingIn || loading}
+              onChange={(event) => setLoginChoice(event.target.value as (typeof names)[number])}
+            >
+              {names.map((name) => (
+                <option key={name} value={name}>{name}</option>
+              ))}
+            </select>
+            {loggingIn ? (
+              <p className="inline-note" role="status">Logging in...</p>
+            ) : (
+              <button
+                className="button button-primary button-wide"
+                type="submit"
+                disabled={loading || !online}
+              >
+                Log in
+              </button>
+            )}
+            {loginError && (
+              <div className="error-banner" role="alert">
+                <span>Login failed. {loginError}</span>
+              </div>
+            )}
+            <p className="panel-footnote">127.0.0.1 only. No password is sent.</p>
+          </form>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className="shell">
       <header className="topbar">
@@ -387,6 +515,14 @@ export default function ShowcasePage() {
             {online ? "Local bridge connected" : "Waiting for local bridge"}
           </span>
           <span className="local-only">127.0.0.1 only</span>
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void logOut()}
+          >
+            Log out
+          </button>
         </div>
       </header>
 
