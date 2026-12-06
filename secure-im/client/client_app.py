@@ -991,6 +991,10 @@ class ClientApp:
         self._disarm_exposed()
         if self.listener is not None:
             try:
+                self.listener.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 self.listener.close()
             except OSError:
                 pass
